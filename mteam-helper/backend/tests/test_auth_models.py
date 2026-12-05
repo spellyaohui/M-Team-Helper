@@ -1,17 +1,18 @@
-"""注册/登录口令最短 8 位；check-init 不暴露令牌策略。"""
+"""新建口令最短 8 位；旧账号登录不套用该限制。"""
 import pytest
 from pydantic import ValidationError
 
 from routers.auth import LoginRequest, RegisterRequest
 
 
-def test_password_min_length_8():
+def test_new_password_min_length_8_login_accepts_legacy_short_password():
     with pytest.raises(ValidationError):
         RegisterRequest(username="admin", password="1234567")
-    with pytest.raises(ValidationError):
-        LoginRequest(username="admin", password="short")
     RegisterRequest(username="admin", password="12345678")
+    LoginRequest(username="admin", password="short")
     LoginRequest(username="admin", password="12345678")
+    with pytest.raises(ValidationError):
+        LoginRequest(username="admin", password="")
 
 
 def test_check_init_schema_has_need_init_only():

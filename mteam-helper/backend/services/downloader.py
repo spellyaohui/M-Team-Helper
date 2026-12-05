@@ -12,6 +12,21 @@ from utils.secret_box import decrypt_secret, mask_secret
 from services.qb_pool import get_qb_snapshot, invalidate_snapshot, lookup_torrent, qb_call
 
 
+def torrent_is_completed(info: Optional[Dict[str, Any]]) -> bool:
+    """已完成则不能按「下载中过期」删除。
+
+    批量结果可能缺 is_completed。进度按 0–100 计，达到 100 也视为完成。
+    """
+    if not info:
+        return False
+    if info.get("is_completed"):
+        return True
+    try:
+        return float(info.get("progress")) >= 100
+    except (TypeError, ValueError):
+        return False
+
+
 def _get_tr_client(downloader):
     """获取 Transmission 客户端（同步）"""
     protocol = "https" if getattr(downloader, 'use_ssl', False) else "http"
@@ -594,34 +609,26 @@ def _sync_get_tr_torrent_info_with_tags(downloader, info_hash: str) -> Optional[
     return None
 
 
-def _sync_get_qb_torrent_info_with_tags(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
-    """同步获取 qBittorrent 种子信息（包含标签）"""
-    return lookup_torrent(downloader, info_hash)
+def _sync_get_qb_torrent_info_with_tags(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:
+    """同步获取 qBittorrent 种子信息（包含标签）。fresh 时不读展示缓存。"""
+    return lookup_torrent(downloader, info_hash, fresh=fresh)
 
 
-async def get_torrent_info_with_tags(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
-    """获取种子信息（包含标签）
-    
-    Args:
-        downloader: 下载器配置对象
-        info_hash: 种子哈希
-    
-    Returns:
-        种子信息字典，包含 tags 列表
+async def get_torrent_info_with_tags(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:
+    """获取种子信息（包含标签）。
+
+    种子不在下载器里时返回 None。连接失败抛出异常，调用方不得当成「已不存在」。
+    fresh=True 用于删种等会改数据的判断，不走 20 秒展示缓存。
     """
-    try:
-        if downloader.type == "qbittorrent":
-            # 使用 asyncio.to_thread 包装，避免阻塞事件循环
-            return await asyncio.to_thread(_sync_get_qb_torrent_info_with_tags, downloader, info_hash)
-        
-        elif downloader.type == "transmission":
-            return await asyncio.to_thread(_sync_get_tr_torrent_info_with_tags, downloader, info_hash)
-        
-        return None
-    
-    except Exception as e:
-        logger.info(f"[Downloader] 获取种子信息失败: {e}")
-        return None
+    if downloader.type == "qbittorrent":
+        return await asyncio.to_thread(
+            _sync_get_qb_torrent_info_with_tags, downloader, info_hash, fresh
+        )
+
+    if downloader.type == "transmission":
+        return await asyncio.to_thread(_sync_get_tr_torrent_info_with_tags, downloader, info_hash)
+
+    return None
 
 
 def _sync_get_tr_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
@@ -636,12 +643,12 @@ def _sync_get_tr_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
     return disk_info
 
 
-def _sync_get_qb_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
-    disk_info = get_qb_snapshot(downloader).get("disk_info") or {}
+def _sync_get_qb_disk_space_info(downloader, fresh: bool = False) -> Optional[Dict[str, Any]]:
+    disk_info = get_qb_snapshot(downloader, force=fresh).get("disk_info") or {}
     return dict(disk_info) if disk_info else None
 
 
-async def get_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
+async def get_disk_space_info(downloader, fresh: bool = False) -> Optional[Dict[str, Any]]:
     """获取磁盘空间信息
     
     Args:
@@ -652,7 +659,7 @@ async def get_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
     """
     try:
         if downloader.type == "qbittorrent":
-            return await asyncio.to_thread(_sync_get_qb_disk_space_info, downloader)
+            return await asyncio.to_thread(_sync_get_qb_disk_space_info, downloader, fresh)
 
         elif downloader.type == "transmission":
             return await asyncio.to_thread(_sync_get_tr_disk_space_info, downloader)
@@ -664,9 +671,9 @@ async def get_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _sync_get_qb_all_torrents(downloader) -> List[Dict[str, Any]]:
-    """同步获取 qBittorrent 所有种子详细信息"""
-    return list(get_qb_snapshot(downloader)["torrents"])
+def _sync_get_qb_all_torrents(downloader, fresh: bool = False) -> List[Dict[str, Any]]:
+    """同步获取 qBittorrent 所有种子详细信息。fresh 时不读展示缓存。"""
+    return list(get_qb_snapshot(downloader, force=fresh)["torrents"])
 
 
 def _sync_get_tr_all_torrents(downloader) -> List[Dict[str, Any]]:
@@ -686,18 +693,20 @@ def _sync_get_tr_all_torrents(downloader) -> List[Dict[str, Any]]:
             "progress": t.progress,
             "downloaded": t.downloaded_ever,
             "uploaded": t.uploaded_ever,
-            "tags": []  # Transmission 不支持标签
+            "tags": [],  # Transmission 不支持标签
+            "is_completed": t.progress >= 100,
         })
     return result
 
 
-async def get_all_torrents_with_details(downloader) -> List[Dict[str, Any]]:
-    """获取下载器中所有种子的详细信息（用于动态删种）
+async def get_all_torrents_with_details(downloader, fresh: bool = False) -> List[Dict[str, Any]]:
+    """获取下载器中所有种子的详细信息。
 
     连接失败时抛出异常，调用方不得把失败当成「下载器里没有种子」。
+    fresh=True 用于自动删种，不复用仪表盘的短时缓存。
     """
     if downloader.type == "qbittorrent":
-        return await asyncio.to_thread(_sync_get_qb_all_torrents, downloader)
+        return await asyncio.to_thread(_sync_get_qb_all_torrents, downloader, fresh)
 
     if downloader.type == "transmission":
         return await asyncio.to_thread(_sync_get_tr_all_torrents, downloader)

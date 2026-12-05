@@ -41,6 +41,10 @@ def get_fernet() -> Fernet:
             secret = ""
 
     if secret:
+        from utils.runtime_secrets import is_public_placeholder
+
+        if is_public_placeholder(secret):
+            raise RuntimeError("MTEAM_SECRET_KEY 仍是模板占位值，不能当作加密密钥")
         _fernet = _build_fernet_from_secret(secret)
         _derived_from_datadir = False
         return _fernet

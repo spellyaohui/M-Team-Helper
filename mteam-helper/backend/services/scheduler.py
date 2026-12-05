@@ -10,7 +10,7 @@ import json
 from database import SessionLocal
 from models import Account, FilterRule, DownloadHistory, Downloader, SystemSettings, beijing_now
 from services.scraper import MTeamAPI, parse_torrent
-from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, get_downloader_total_size, delete_torrents_by_strategy, delete_torrents_by_free_space, get_disk_space_info, check_torrents_unregistered, normalize_torrent_status
+from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, get_downloader_total_size, delete_torrents_by_strategy, delete_torrents_by_free_space, get_disk_space_info, check_torrents_unregistered, normalize_torrent_status, torrent_is_completed
 from services.rule_matcher import match_torrent
 from services.schedule_control import is_task_allowed, get_schedule_control, parse_hhmm_to_minutes
 from config import settings, TORRENT_DIR
@@ -26,6 +26,21 @@ from utils.history_records import (
 )
 
 scheduler = AsyncIOScheduler()
+
+
+def load_automation_downloader(db: Session, downloader_id):
+    """自动推送和自动删种只使用启用中的下载器。
+
+    停用会停掉自动任务，包括已经排队的精准删种。
+    界面上手动添加、暂停、删除不经过这里。
+    """
+    if not downloader_id:
+        return None
+    return (
+        db.query(Downloader)
+        .filter(Downloader.id == downloader_id, Downloader.is_active == True)
+        .first()
+    )
 
 # 到期前提前删除的时间（秒）
 EXPIRE_DELETE_ADVANCE_SECONDS = 300  # 5分钟
@@ -140,9 +155,9 @@ async def execute_precise_delete(history_id: int, torrent_name: str, info_hash: 
             logger.warning(f"精准删种: 种子 {torrent_name} 没有关联下载器")
             return
         
-        downloader = db.query(Downloader).filter(Downloader.id == record.downloader_id).first()
+        downloader = load_automation_downloader(db, record.downloader_id)
         if not downloader:
-            logger.warning(f"精准删种: 下载器不存在")
+            logger.info(f"精准删种: 下载器已停用或不存在，跳过 {torrent_name}")
             return
         
         # 获取自动删种设置，检查是否启用
@@ -173,25 +188,44 @@ async def execute_precise_delete(history_id: int, torrent_name: str, info_hash: 
                     logger.info(f"精准删种: 跳过正常种子 {torrent_name}")
                     return
         
-        # 检查种子是否还在下载器中
-        torrent_info = await get_torrent_info_with_tags(downloader, info_hash)
-        
+        # 删种决策读实时数据，不使用仪表盘缓存。查询失败不改历史状态。
+        try:
+            torrent_info = await get_torrent_info_with_tags(downloader, info_hash, fresh=True)
+        except Exception as exc:
+            logger.warning(f"精准删种: 查询失败，保留记录 {torrent_name}: {exc}")
+            return
+
         if torrent_info is None:
             record.status = "expired_deleted"
             logger.info(f"精准删种: 种子 {torrent_name} 已不存在")
             db.commit()
             return
-        
-        if torrent_info.get("is_completed"):
+
+        if torrent_is_completed(torrent_info):
             record.status = "completed"
             logger.info(f"精准删种: 种子 {torrent_name} 已完成下载")
             db.commit()
             return
-        
-        # 执行删除
-        progress = torrent_info.get("progress", 0)
+
+        try:
+            latest = await get_torrent_info_with_tags(downloader, info_hash, fresh=True)
+        except Exception as exc:
+            logger.warning(f"精准删种: 删除前复核失败，保留记录 {torrent_name}: {exc}")
+            return
+        if latest is None:
+            record.status = "expired_deleted"
+            logger.info(f"精准删种: 种子 {torrent_name} 已不存在")
+            db.commit()
+            return
+        if torrent_is_completed(latest):
+            record.status = "completed"
+            logger.info(f"精准删种: 种子 {torrent_name} 删除前已完成，取消删除")
+            db.commit()
+            return
+
+        progress = latest.get("progress", 0) or 0
         logger.info(f"精准删种: 删除种子 {torrent_name} (进度: {progress:.1f}%)")
-        
+
         success = await delete_torrent(downloader, info_hash, delete_files=True)
         
         if success:
@@ -217,11 +251,15 @@ def get_rule_ordering():
 
 async def process_favorite_rule(rule: FilterRule, account: Account, db: Session):
     """处理单条收藏监控规则"""
+    if rule.downloader_id and load_automation_downloader(db, rule.downloader_id) is None:
+        logger.info(f"收藏监控规则 '{rule.name}' 的下载器已停用或不存在，跳过")
+        return
+
     api = MTeamAPI(account.api_key)
     queue_base = None
     favorite_pushed = 0
     if rule.downloader_id and rule.max_downloading:
-        queue_downloader = db.query(Downloader).filter(Downloader.id == rule.downloader_id).first()
+        queue_downloader = load_automation_downloader(db, rule.downloader_id)
         if queue_downloader:
             try:
                 queue_base = await get_downloading_count(queue_downloader)
@@ -292,9 +330,7 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
         status = "downloaded"
         info_hash = None
         if rule.downloader_id:
-            downloader = db.query(Downloader).filter(
-                Downloader.id == rule.downloader_id
-            ).first()
+            downloader = load_automation_downloader(db, rule.downloader_id)
 
             if downloader:
                 info_hash = await add_torrent(
@@ -336,7 +372,7 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
             db.add(history)
         orphan_downloader = None
         if rule.downloader_id:
-            orphan_downloader = db.query(Downloader).filter(Downloader.id == rule.downloader_id).first()
+            orphan_downloader = load_automation_downloader(db, rule.downloader_id)
         saved = await commit_history_or_cleanup_orphan(
             db,
             info_hash=info_hash,
@@ -483,12 +519,15 @@ async def auto_download_torrents():
                     logger.error(f"处理收藏监控规则 '{rule.name}' 失败: {e}")
                 continue
 
+            # 停用的下载器不参与自动下载。手动操作不受此限制。
+            if rule.downloader_id and load_automation_downloader(db, rule.downloader_id) is None:
+                logger.info(f"规则 '{rule.name}' 的下载器已停用或不存在，跳过")
+                continue
+
             # 提前检查下载队列限制，避免不必要的网站访问
             queue_base = None
             if rule.downloader_id and rule.max_downloading:
-                downloader = db.query(Downloader).filter(
-                    Downloader.id == rule.downloader_id
-                ).first()
+                downloader = load_automation_downloader(db, rule.downloader_id)
                 
                 if downloader:
                     try:
@@ -643,9 +682,7 @@ async def auto_download_torrents():
                     status = "downloaded"
                     info_hash = None
                     if rule.downloader_id:
-                        downloader = db.query(Downloader).filter(
-                            Downloader.id == rule.downloader_id
-                        ).first()
+                        downloader = load_automation_downloader(db, rule.downloader_id)
                         
                         if downloader:
                             info_hash = await add_torrent(
@@ -824,9 +861,12 @@ async def check_expired_torrents():
         for downloader_id, grouped in grouped_records.items():
             downloader = downloaders_by_id.get(downloader_id)
             torrent_map = None
+            if downloader and not downloader.is_active:
+                logger.info(" 下载器已停用，跳过自动删种: %s", downloader.name)
+                continue
             if downloader:
                 try:
-                    torrents = await get_all_torrents_with_details(downloader)
+                    torrents = await get_all_torrents_with_details(downloader, fresh=True)
                     torrent_map = {(item.get("hash") or "").lower(): item for item in torrents}
                 except Exception as exc:
                     logger.info(" 获取下载器 %s 种子列表失败，本轮跳过: %s", downloader.name, exc)
@@ -857,7 +897,7 @@ async def check_expired_torrents():
                         logger.info(f" 种子已不存在: {record.torrent_name}")
                         continue
 
-                    if torrent_info.get("is_completed"):
+                    if torrent_is_completed(torrent_info):
                         record.status = "completed"
                         logger.info(f" 种子已完成: {record.torrent_name}")
                         continue
@@ -875,6 +915,22 @@ async def check_expired_torrents():
                     logger.info(
                         f" 删除种子: {record.torrent_name} (原因: {reason}, {mode_info}, 进度: {progress:.1f}%)"
                     )
+
+                    try:
+                        latest = await get_torrent_info_with_tags(
+                            downloader, record.info_hash, fresh=True
+                        )
+                    except Exception as exc:
+                        logger.info(f" 删除前复核失败，跳过 {record.torrent_name}: {exc}")
+                        continue
+                    if latest is None:
+                        record.status = "expired_deleted"
+                        logger.info(f" 种子已不存在: {record.torrent_name}")
+                        continue
+                    if torrent_is_completed(latest):
+                        record.status = "completed"
+                        logger.info(f" 删除前种子已完成，取消删除: {record.torrent_name}")
+                        continue
 
                     success = await delete_torrent(downloader, record.info_hash, delete_files=True)
                     if success:
@@ -951,7 +1007,7 @@ async def check_dynamic_delete():
             logger.info(f" 检查下载器: {downloader.name}")
             
             # 获取磁盘空间信息
-            disk_info = await get_disk_space_info(downloader)
+            disk_info = await get_disk_space_info(downloader, fresh=True)
             if not disk_info:
                 logger.info(f" 无法获取下载器 {downloader.name} 的磁盘空间信息")
                 return
@@ -981,7 +1037,7 @@ async def check_dynamic_delete():
             logger.info(f" 需要释放空间: {need_to_free_gb:.2f} GB")
             
             # 获取所有种子详细信息
-            all_torrents = await get_all_torrents_with_details(downloader)
+            all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
             if not all_torrents:
                 logger.info(f" 下载器 {downloader.name} 没有种子")
                 return
@@ -1101,8 +1157,8 @@ async def check_unregistered_torrents():
             try:
                 logger.info(f"检查下载器: {downloader.name}")
                 
-                # 获取该下载器的所有种子
-                all_torrents = await get_all_torrents_with_details(downloader)
+                # 获取该下载器的所有种子（删种不用展示缓存）
+                all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
                 
                 if not all_torrents:
                     continue
@@ -1194,7 +1250,7 @@ async def sync_download_status():
             if not downloader:
                 continue
             try:
-                all_torrents = await get_all_torrents_with_details(downloader)
+                all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
                 torrent_info_map = {t.get("hash", "").lower(): t for t in all_torrents}
             except Exception:
                 continue
@@ -1214,8 +1270,7 @@ async def sync_download_status():
                     new_status = normalize_torrent_status(
                         torrent_info.get("state", ""),
                         torrent_info.get("progress", 0),
-                        torrent_info.get("progress", 0) >= 100
-                        or torrent_info.get("is_completed", False),
+                        torrent_is_completed(torrent_info),
                     )
 
                     if new_status == "seeding":

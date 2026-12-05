@@ -51,6 +51,7 @@ _op_locks: Dict[tuple, threading.Lock] = {}
 _clients: Dict[tuple, Any] = {}
 _refresh_locks: Dict[tuple, threading.Lock] = {}
 _snapshots: Dict[tuple, tuple] = {}
+_generations: Dict[Any, int] = {}
 
 
 def reset_for_tests() -> None:
@@ -58,17 +59,32 @@ def reset_for_tests() -> None:
     with _guard:
         _clients.clear()
         _snapshots.clear()
+        _generations.clear()
         _op_locks.clear()
         _refresh_locks.clear()
 
 
+def _generation_locked(key) -> int:
+    return _generations.get(key, 0) + _generations.get("*", 0)
+
+
+def _bump_generation_locked(key=None) -> None:
+    if key is None:
+        _generations["*"] = _generations.get("*", 0) + 1
+        return
+    _generations[key] = _generations.get(key, 0) + 1
+
+
 def invalidate_snapshot(downloader=None) -> None:
-    """丢弃快照。downloader 为空时清空全部。"""
+    """丢弃快照。downloader 为空时清空全部。进行中的刷新不能把旧数据写回。"""
     with _guard:
         if downloader is None:
             _snapshots.clear()
+            _bump_generation_locked(None)
             return
-        _snapshots.pop(_snapshot_key(downloader), None)
+        key = _snapshot_key(downloader)
+        _snapshots.pop(key, None)
+        _bump_generation_locked(key)
 
 
 def invalidate_credentials() -> None:
@@ -76,6 +92,7 @@ def invalidate_credentials() -> None:
     with _guard:
         _clients.clear()
         _snapshots.clear()
+        _bump_generation_locked(None)
 
 
 def _qb_key(downloader) -> tuple:
@@ -328,14 +345,19 @@ def get_qb_snapshot(downloader, max_age: float = SNAPSHOT_TTL_SECONDS, force: bo
                 cached = _snapshots.get(key)
             if cached and now - cached[0] < max_age:
                 return cached[1]
+        with _guard:
+            seen = _generation_locked(key)
         payload = _build_snapshot(downloader)
         with _guard:
+            if _generation_locked(key) != seen:
+                logger.info("[Downloader] 快照刷新期间已失效，不写回缓存")
+                return payload
             _snapshots[key] = (time.monotonic(), payload)
         return payload
 
 
-def lookup_torrent(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
+def lookup_torrent(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:
     if not info_hash:
         return None
-    snapshot = get_qb_snapshot(downloader)
+    snapshot = get_qb_snapshot(downloader, force=fresh)
     return snapshot["by_hash"].get(info_hash.lower())

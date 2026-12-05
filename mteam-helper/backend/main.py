@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from config import settings, get_cors_origins
+from utils.runtime_secrets import validate_runtime_secrets
 from database import init_db
 from routers import accounts, downloaders, torrents, rules, history
 from routers.auth import router as auth_router
@@ -52,6 +53,16 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理：启动和关闭时的处理"""
     # 启动时执行
     app_logger.info("M-Team Helper 服务启动")
+
+    secret_errors = validate_runtime_secrets(
+        settings.HOST,
+        settings.MTEAM_INIT_TOKEN,
+        settings.MTEAM_SECRET_KEY,
+    )
+    if secret_errors:
+        message = "拒绝启动：" + "；".join(secret_errors)
+        app_logger.error(message)
+        raise RuntimeError(message)
 
     # 1. 初始化数据库连接并自动执行迁移
     init_db()

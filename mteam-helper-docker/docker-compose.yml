@@ -14,9 +14,9 @@ services:
       - TZ=Asia/Shanghai
       - DEBUG=False
       - HOST=0.0.0.0
-      # 对外监听（HOST=0.0.0.0）时必填：空库首次注册的安装令牌，不能只靠本机 IP 判断
+      # 对外监听时必填。保留模板占位值时进程会拒绝启动，换成足够长的随机串后再部署
       - MTEAM_INIT_TOKEN=请替换为足够长的随机串
-      # 必填：敏感字段加密密钥。不设则与数据库同目录派生，丢失后无法解密
+      # 必填。占位值不能当作加密密钥，进程会拒绝启动
       - MTEAM_SECRET_KEY=请替换为足够长的随机串
       # M-Team API 地址（一般不需要修改）
       - MTEAM_BASE_URL=https://api.m-team.cc

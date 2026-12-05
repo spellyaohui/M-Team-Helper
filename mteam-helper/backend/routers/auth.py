@@ -42,7 +42,8 @@ Base.metadata.create_all(bind=engine)
 
 class LoginRequest(BaseModel):
     username: str
-    password: str = Field(min_length=8)
+    # 旧账号可能短于 8 位。长度限制只加在注册和新密码上，否则无法登录并升级哈希。
+    password: str = Field(min_length=1)
 
 
 class LoginResponse(BaseModel):

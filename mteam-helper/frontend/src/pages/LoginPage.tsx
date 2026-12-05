@@ -108,7 +108,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
               name="password" 
               rules={[
                 { required: true, message: '请输入密码' },
-                { min: 8, message: '密码至少 8 位' },
+                ...(isRegister ? [{ min: 8, message: '密码至少 8 位' }] : []),
               ]}
               style={{ marginBottom: isRegister && needInit ? 16 : 32 }}
             >

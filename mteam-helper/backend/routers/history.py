@@ -20,6 +20,7 @@ from services.downloader import (
     resume_torrent,
     delete_torrent,
     normalize_torrent_status,
+    torrent_is_completed,
 )
 from config import TORRENT_DIR
 from utils.beijing_time import parse_to_beijing_naive
@@ -577,8 +578,8 @@ async def sync_download_status(
             continue
         
         try:
-            # 批量获取该下载器的所有种子信息
-            all_torrents = await get_all_torrents_with_details(downloader)
+            # 同步会把缺失种子标成已删除，必须读实时列表
+            all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
             torrent_info_map = {t.get("hash", "").lower(): t for t in all_torrents}
             
             # 批量更新该下载器的所有记录
@@ -594,7 +595,7 @@ async def sync_download_status(
                         new_status = normalize_torrent_status(
                             torrent_info.get("state", ""),
                             torrent_info.get("progress", 0),
-                            torrent_info.get("is_completed", False)
+                            torrent_is_completed(torrent_info),
                         )
                         
                         if new_status and record.status != new_status:

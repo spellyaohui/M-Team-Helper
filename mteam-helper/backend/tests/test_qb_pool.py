@@ -124,3 +124,22 @@ def test_snapshot_single_flight(monkeypatch):
     assert again["by_hash"]["abc"]["tags"] == ["free", "keep"]
     assert calls["info"] == 1
     qb_pool.reset_for_tests()
+
+
+def test_invalidate_during_refresh_does_not_restore_snapshot(monkeypatch):
+    """刷新过程中失效后，旧快照不能再写回缓存。"""
+    calls = {"login": 0, "info": 0}
+    downloader = _downloader()
+
+    class Slow(_Client):
+        def torrents_info(self):
+            self.calls["info"] += 1
+            qb_pool.invalidate_snapshot(downloader)
+            return [_Torrent()]
+
+    monkeypatch.setattr(qb_pool, "_new_client", lambda _downloader: Slow(calls))
+    qb_pool.reset_for_tests()
+    qb_pool.get_qb_snapshot(downloader)
+    qb_pool.get_qb_snapshot(downloader)
+    assert calls["info"] == 2
+    qb_pool.reset_for_tests()
