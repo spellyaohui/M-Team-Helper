@@ -8,14 +8,14 @@
 - 2026-01-27：新增根级 `.dockerignore`，排除本地 venv/data 出构建上下文，重建并推送镜像。
 
 ## 当前镜像标签
-- `spellyaohui/mteam-helper:2.0.9`
+- `spellyaohui/mteam-helper:2.0.10`
 - `spellyaohui/mteam-helper:latest`
 
 > 构建并推送后请更新下方 digest。
 
 两个标签当前指向的 digest：
 ```
-（待 2.0.9 镜像推送后填写）
+（待 2.0.10 镜像推送后填写）
 ```
 
 ## 尚存漏洞
