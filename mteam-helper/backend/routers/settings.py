@@ -6,6 +6,9 @@ import json
 
 from database import get_db
 from models import SystemSettings
+from services.schedule_control import validate_time_ranges
+from utils.http_errors import reraise_http_or_generic
+from utils.logger import api_logger as logger
 
 router = APIRouter(prefix="/settings", tags=["系统设置"])
 
@@ -247,7 +250,7 @@ async def update_refresh_intervals(
     try:
         await restart_scheduler_with_new_intervals(settings.dict())
     except Exception as e:
-        print(f"[Settings] 重启调度器失败: {e}")
+        logger.exception("重启调度器失败: %s", e)
     
     return {
         "success": True,
@@ -330,6 +333,11 @@ async def update_schedule_control(
         }
     ]
     """
+    try:
+        validate_time_ranges(settings.time_ranges)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="时间段必须是合法的 HH:MM")
+
     setting = db.query(SystemSettings).filter(
         SystemSettings.key == "schedule_control"
     ).first()
@@ -378,10 +386,7 @@ async def restart_scheduler():
             "intervals": current_intervals
         }
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"重启调度器失败: {str(e)}"
-        )
+        reraise_http_or_generic(e, detail="重启调度器失败")
 
 @router.get("/")
 async def list_all_settings(db: Session = Depends(get_db)):

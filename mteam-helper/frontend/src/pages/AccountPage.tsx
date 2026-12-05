@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { App, Table, Button, Modal, Form, Input, Space, Tag, Popconfirm } from 'antd';
 import { PlusOutlined, ReloadOutlined, DeleteOutlined } from '@ant-design/icons';
 import { accountApi } from '../api';
+import { formatBytes } from '../utils/formatBytes';
 
 interface Account {
   id: number;
@@ -14,14 +15,6 @@ interface Account {
   ratio: number;
   bonus: number;
 }
-
-const formatBytes = (bytes: number) => {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-};
 
 export default function AccountPage() {
   const { message } = App.useApp();
@@ -84,8 +77,8 @@ export default function AccountPage() {
       key: 'is_active',
       render: (v: boolean) => <Tag color={v ? 'green' : 'red'}>{v ? '正常' : '禁用'}</Tag>
     },
-    { title: '上传量', dataIndex: 'upload', key: 'upload', render: formatBytes },
-    { title: '下载量', dataIndex: 'download', key: 'download', render: formatBytes },
+    { title: '上传量', dataIndex: 'upload', key: 'upload', render: (v: number) => formatBytes(v) },
+    { title: '下载量', dataIndex: 'download', key: 'download', render: (v: number) => formatBytes(v) },
     { title: '分享率', dataIndex: 'ratio', key: 'ratio', render: (v: number) => v.toFixed(2) },
     { title: '魔力值', dataIndex: 'bonus', key: 'bonus', render: (v: number) => v.toFixed(1) },
     {

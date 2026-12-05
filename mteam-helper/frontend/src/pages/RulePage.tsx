@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, createContext, useContext, type HTMLAttributes, type CSSProperties } from 'react';
+import { useState, useEffect, createContext, useContext, type HTMLAttributes, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { App, Table, Button, Modal, Form, Input, Switch, InputNumber, Select, Space, Tag, Popconfirm, Checkbox, Card, theme, Row, Col, Spin } from 'antd';
 import { PlusOutlined, EditOutlined, DeleteOutlined, FilterOutlined, MenuOutlined } from '@ant-design/icons';
@@ -23,6 +23,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { snapCenterToCursor } from '@dnd-kit/modifiers';
 import { accountApi, ruleApi, downloaderApi, torrentApi } from '../api';
+import { useTableHeight } from '../hooks/useTableHeight';
 
 const { useToken } = theme;
 
@@ -129,28 +130,7 @@ export default function RulePage() {
   const [activeId, setActiveId] = useState<number | null>(null);
   const [form] = Form.useForm();
 
-  // 动态计算表格高度
-  const [tableHeight, setTableHeight] = useState(500);
-  const tableContainerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    // 使用 ResizeObserver 监听容器高度变化
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        // 减去表头高度 (~55px) 和分页器高度 (~64px) 及预留缓冲
-        const height = entry.contentRect.height - 130;
-        setTableHeight(Math.max(200, height));
-      }
-    });
-
-    if (tableContainerRef.current) {
-      resizeObserver.observe(tableContainerRef.current);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
+  const { containerRef: tableContainerRef, tableHeight } = useTableHeight(130);
 
   // 监听下载器选择变化，获取对应的标签列表
   const selectedDownloaderId = Form.useWatch('downloader_id', form);

@@ -19,7 +19,7 @@ import {
 } from '@ant-design/icons';
 import zhCN from 'antd/locale/zh_CN';
 import LoginPage from './pages/LoginPage';
-import { authApi } from './api';
+import { authApi, setUnauthorizedHandler } from './api';
 import { lightTheme, darkTheme } from './theme';
 import { useTheme } from './context/ThemeContext';
 import './App.css';
@@ -34,6 +34,18 @@ const DashboardPage = lazy(() => import('./pages/DashboardPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
 const { Header, Sider, Content } = Layout;
+
+function SessionExpiredBridge({ onExpired }: { onExpired: () => void }) {
+  const { message } = AntdApp.useApp();
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      onExpired();
+      message.warning('会话已过期');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [onExpired, message]);
+  return null;
+}
 
 type PageKey = 'dashboard' | 'accounts' | 'torrents' | 'rules' | 'downloaders' | 'history' | 'settings';
 
@@ -242,7 +254,7 @@ function App() {
     const savedUsername = localStorage.getItem('username');
 
     if (token && savedUsername) {
-      authApi.verify(token)
+      authApi.verify()
         .then(() => {
           setIsLoggedIn(true);
           setUsername(savedUsername);
@@ -263,10 +275,7 @@ function App() {
   };
 
   const handleLogout = () => {
-    const token = localStorage.getItem('token');
-    if (token) {
-      authApi.logout(token);
-    }
+    authApi.logout().catch(() => undefined);
     localStorage.removeItem('token');
     localStorage.removeItem('username');
     setIsLoggedIn(false);
@@ -276,6 +285,12 @@ function App() {
   return (
     <ConfigProvider locale={zhCN} theme={currentTheme}>
       <AntdApp>
+        <SessionExpiredBridge
+          onExpired={() => {
+            setIsLoggedIn(false);
+            setUsername('');
+          }}
+        />
         {loading ? (
           <div className="loading-container" style={{
             background: isDarkMode ? '#1f2937' : '#f3f4f6',

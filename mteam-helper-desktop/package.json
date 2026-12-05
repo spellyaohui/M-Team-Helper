@@ -1,6 +1,6 @@
 {
   "name": "mteam-helper-desktop",
-  "version": "2.0.8",
+  "version": "2.0.9",
   "description": "M-Team Helper 桌面版 - PT站自动化助手",
   "main": "main.js",
   "author": "spellyaohui",
@@ -18,7 +18,7 @@
     "electron-store": "^8.1.0"
   },
   "devDependencies": {
-    "electron": "^28.0.0",
+    "electron": "^33.2.1",
     "electron-builder": "^24.9.1",
     "jimp": "^1.6.0",
     "sharp": "^0.34.5",
@@ -69,10 +69,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "M-Team Helper"
+      "shortcutName": "M-Team Helper",
+      "artifactName": "M-Team.Helper.Setup.${version}_win_x64.${ext}"
     },
     "portable": {
-      "artifactName": "MTeam-Helper-Portable-${version}.exe"
+      "artifactName": "MTeam-Helper-Portable-${version}_win_x64.${ext}"
     }
   }
 }

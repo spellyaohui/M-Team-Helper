@@ -29,7 +29,8 @@ LABEL description="M-Team Helper - PT站自动化助手"
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    HOST=0.0.0.0
 
 WORKDIR /app
 
@@ -68,7 +69,11 @@ RUN mkdir -p /app/frontend/dist
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
 # 创建数据目录
-RUN mkdir -p /app/data/torrents
+RUN mkdir -p /app/data/torrents \
+    && groupadd -r appuser && useradd -r -g appuser -u 1000 appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 # 暴露端口
 EXPOSE 8001

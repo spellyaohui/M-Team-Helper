@@ -76,7 +76,7 @@ echo.
 echo ========================================
 echo 构建完成！
 echo 输出目录: dist\
-echo - 安装包: M-Team Helper Setup 1.0.0.exe
-echo - 便携版: MTeam-Helper-Portable-1.0.0.exe
+echo - 安装包: M-Team.Helper.Setup.x.x.x_win_x64.exe
+echo - 便携版: MTeam-Helper-Portable-x.x.x_win_x64.exe
 echo ========================================
 pause

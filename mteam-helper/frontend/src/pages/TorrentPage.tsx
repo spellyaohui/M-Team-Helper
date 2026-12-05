@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { App, Table, Button, Select, Input, Tag, Form, InputNumber, Card, Row, Col, theme, Tooltip, Modal, Space } from 'antd';
 import { SearchOutlined, DownloadOutlined, CloudDownloadOutlined, FileTextOutlined, SendOutlined } from '@ant-design/icons';
 import { accountApi, torrentApi, downloaderApi } from '../api';
+import { useTableHeight } from '../hooks/useTableHeight';
 
 const { useToken } = theme;
 
@@ -54,28 +55,7 @@ export default function TorrentPage() {
   const [page, setPage] = useState(1);
   const [form] = Form.useForm();
 
-  // 动态计算表格高度
-  const [tableHeight, setTableHeight] = useState(500);
-  const tableContainerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    // 使用 ResizeObserver 监听容器高度变化
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        // 减去表头高度 (~55px) 和分页器高度 (~64px) 及预留缓冲
-        const height = entry.contentRect.height - 130;
-        setTableHeight(Math.max(200, height));
-      }
-    });
-
-    if (tableContainerRef.current) {
-      resizeObserver.observe(tableContainerRef.current);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
+  const { containerRef: tableContainerRef, tableHeight } = useTableHeight(130);
 
   // 批量选择和推送相关状态
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);

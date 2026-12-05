@@ -1,16 +1,17 @@
 import { useState, useEffect, useRef } from 'react';
 import { App, Row, Col, Card, Table, Tag, Avatar, Spin, theme, Tooltip, Progress } from 'antd';
-import { 
-  UserOutlined, 
-  CloudDownloadOutlined, 
-  FilterOutlined, 
+import {
+  UserOutlined,
+  CloudDownloadOutlined,
+  FilterOutlined,
   HistoryOutlined,
   ArrowUpOutlined,
   ArrowDownOutlined,
-  CheckCircleOutlined
+  CheckCircleOutlined,
 } from '@ant-design/icons';
-import { Line } from '@ant-design/plots';
 import { dashboardApi } from '../api';
+import { DownloadTrendChart } from '../components/DownloadTrendChart';
+import { formatBytes } from '../utils/formatBytes';
 import dayjs from 'dayjs';
 
 const { useToken } = theme;
@@ -68,15 +69,6 @@ interface DashboardData {
   recent_activities: RecentActivity[];
   download_trends: Record<string, number>;
 }
-
-// 格式化文件大小
-const formatBytes = (bytes: number): string => {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-};
 
 // 格式化速度
 const formatSpeed = (bytesPerSecond: number): string => {
@@ -384,7 +376,7 @@ export default function DashboardPage() {
             style={{ marginBottom: 24, background: token.colorBgContainer }}
           >
             <div style={{ height: 300 }}>
-              <Line {...trendConfig} />
+              <DownloadTrendChart {...trendConfig} />
             </div>
           </Card>
 

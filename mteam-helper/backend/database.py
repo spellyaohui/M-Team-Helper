@@ -53,40 +53,27 @@ def get_db():
 def init_db():
     """初始化数据库并执行迁移"""
     Base.metadata.create_all(bind=engine)
-    
+
     try:
         from utils.db_migration import auto_migrate_database
         auto_migrate_database()
     except Exception as e:
         print(f"[Migration] 自动迁移检查失败: {e}")
-    
-    # 执行数据库迁移
+
+    # 单一迁移路径：新列/索引走 auto_migrate，勿再向 run_migrations 堆 ALTER
     run_migrations()
+
+    try:
+        from utils.secret_box import migrate_plaintext_secrets
+        migrate_plaintext_secrets()
+    except Exception as e:
+        print(f"[Migration] 敏感字段转密文失败: {e}")
 
 
 def run_migrations():
-    """执行数据库迁移，添加缺失的列"""
-    migrations = [
-        # (表名, 列名, 列定义)
-        ("filter_rules", "max_publish_hours", "INTEGER"),
-        ("filter_rules", "sort_order", "INTEGER"),
-        ("filter_rules", "min_leechers", "INTEGER"),
-        ("filter_rules", "max_leechers", "INTEGER"),
-        ("filter_rules", "download_limit_kbps", "INTEGER"),
-        ("filter_rules", "upload_limit_kbps", "INTEGER"),
-    ]
-    
-    with engine.connect() as conn:
-        for table_name, column_name, column_type in migrations:
-            # 检查列是否存在
-            result = conn.execute(text(f"PRAGMA table_info({table_name})"))
-            columns = [row[1] for row in result.fetchall()]
-            
-            if column_name not in columns:
-                # 添加缺失的列
-                try:
-                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"))
-                    conn.commit()
-                    print(f"[Migration] 已添加列: {table_name}.{column_name}")
-                except Exception as e:
-                    print(f"[Migration] 添加列失败 {table_name}.{column_name}: {e}")
+    """历史硬编码 ALTER 路径，已停用。
+
+    新列与索引一律走 utils.db_migration.auto_migrate_database，
+    请勿再向本函数追加 ALTER TABLE。
+    """
+    return

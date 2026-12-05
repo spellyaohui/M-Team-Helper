@@ -13,7 +13,7 @@ docker-compose up -d
 
 - Web UI: http://localhost:9091
 - 用户名: `admin`
-- 密码: `admin123`（请在 docker-compose.yml 中修改）
+- 密码: 无默认值，必须在 `docker-compose.yml` 中自行设置 `PASS`
 
 ## 目录说明
 
@@ -29,7 +29,7 @@ docker-compose up -d
 - 地址: `localhost`（或 Docker 宿主机 IP）
 - 端口: `9091`
 - 用户名: `admin`
-- 密码: `admin123`
+- 密码: 与 compose 中自行设置的 `PASS` 一致
 
 ## 常用命令
 

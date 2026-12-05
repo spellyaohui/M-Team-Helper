@@ -18,7 +18,8 @@ services:
       - PGID=1000
       - TZ=Asia/Shanghai
       - USER=admin           # Web UI 用户名
-      - PASS=admin123        # Web UI 密码（请修改）
+      # 无默认密码：必须自行设置，否则 Web UI 无认证
+      # - PASS=your-strong-password
       # - TRANSMISSION_WEB_HOME=/flood-for-transmission/  # 可选：使用 Flood UI
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9091/transmission/web/"]

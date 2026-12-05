@@ -107,6 +107,9 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - DEBUG=False
+      - HOST=0.0.0.0
+      - MTEAM_INIT_TOKEN=请替换为足够长的随机串
+      - MTEAM_SECRET_KEY=请替换为足够长的随机串
       - MTEAM_BASE_URL=https://api.m-team.cc
 ```
 
@@ -126,6 +129,9 @@ docker run -d \
   -v $(pwd)/data:/app/data \
   -e TZ=Asia/Shanghai \
   -e DEBUG=False \
+  -e HOST=0.0.0.0 \
+  -e MTEAM_INIT_TOKEN=请替换为足够长的随机串 \
+  -e MTEAM_SECRET_KEY=请替换为足够长的随机串 \
   -e MTEAM_BASE_URL=https://api.m-team.cc \
   spellyaohui/mteam-helper:latest
 ```
@@ -133,8 +139,8 @@ docker run -d \
 部署完成后访问：
 
 - Web 界面：`http://服务器IP:8001`
-- API 文档：`http://服务器IP:8001/docs`
 - 健康检查：`http://服务器IP:8001/health`
+- API 文档：仅当 `DEBUG=True` 时提供 `/docs`（默认 `DEBUG=False` 不开放）
 
 ### 方式二：Linux 一键部署
 
@@ -216,19 +222,23 @@ npm run dev
 MTEAM_BASE_URL=https://api.m-team.cc
 DATABASE_URL=sqlite:///./data/mteam.db
 DEBUG=False
+HOST=127.0.0.1
 ```
 
 说明：
 
 - `MTEAM_BASE_URL`：M-Team API 地址。
 - `DATABASE_URL`：数据库地址，默认使用 SQLite。
-- `DEBUG`：是否启用调试模式。
+- `DEBUG`：是否启用调试模式；为 False 时不提供 `/docs`。
+- `HOST`：监听地址，本地默认 `127.0.0.1`；Docker 入口绑定 `0.0.0.0`。
+- `MTEAM_INIT_TOKEN`：空库首用户注册令牌。`HOST` 仅本机时可不设；`HOST=0.0.0.0` 时必须设置。初始化后注册永久关闭。
+- `MTEAM_SECRET_KEY`：敏感字段加密密钥。Docker / 生产环境必须设置；未设置时从数据目录派生（与库同目录）。
 
 ## 首次使用流程
 
 ### 1. 初始化管理员账号
 
-系统首次启动时，`/auth/check-init` 会返回是否需要初始化；首个注册用户会成为管理员。
+系统首次启动时，`/auth/check-init` 会返回是否需要初始化。`HOST=0.0.0.0` 时必须提供安装令牌（`MTEAM_INIT_TOKEN`）；仅本机监听且未设令牌时才允许 localhost 完成初始化。首个用户成为管理员后，注册接口永久关闭。
 
 ### 2. 添加 M-Team 账号
 
@@ -445,7 +455,6 @@ mteam-helper/
 - TypeScript 5
 - Ant Design
 - Vite 7
-- React Router 7
 
 ## 许可证
 

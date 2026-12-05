@@ -1,40 +1,49 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
-from datetime import datetime, timedelta, timezone
-import hashlib
-import secrets
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Column, Integer, String, DateTime, Boolean, text
+from pydantic import BaseModel, Field
+from typing import Optional
 
 from database import get_db, Base, engine
-from sqlalchemy import Column, Integer, String, DateTime, Boolean
+from config import settings
+from utils.session_tokens import (
+    beijing_now,
+    create_session,
+    revoke_session,
+    revoke_sessions_for_user,
+    validate_token,
+)
+from utils.auth_deps import resolve_token_from_credentials
+from utils.auth_guard import evaluate_register_access
+from utils.login_limiter import login_limiter
+from utils.password import hash_password, needs_rehash, verify_password
+import secrets
 
-# 北京时间 (UTC+8)
-BEIJING_TZ = timezone(timedelta(hours=8))
+router = APIRouter(prefix="/auth", tags=["认证"])
+_bearer = HTTPBearer(auto_error=False)
 
-def beijing_now():
-    """获取当前北京时间"""
-    return datetime.now(BEIJING_TZ).replace(tzinfo=None)
 
-# 用户模型
 class User(Base):
     """系统用户"""
     __tablename__ = "users"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(50), unique=True, index=True)
-    password_hash = Column(String(128))
+    password_hash = Column(String(255))
     is_admin = Column(Boolean, default=False)
     created_at = Column(DateTime, default=beijing_now)
     last_login = Column(DateTime, nullable=True)
 
-# 创建表
+
 Base.metadata.create_all(bind=engine)
 
-router = APIRouter(prefix="/auth", tags=["认证"])
 
 class LoginRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(min_length=8)
+
 
 class LoginResponse(BaseModel):
     success: bool
@@ -42,112 +51,132 @@ class LoginResponse(BaseModel):
     token: str = ""
     username: str = ""
 
+
 class RegisterRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(min_length=8)
+    init_token: Optional[str] = None
 
-def hash_password(password: str) -> str:
-    """密码哈希"""
-    return hashlib.sha256(password.encode()).hexdigest()
 
 def generate_token() -> str:
-    """生成简单 token"""
     return secrets.token_hex(32)
 
-# 简单的 token 存储（生产环境应使用 Redis）
-active_tokens: dict = {}
+
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return ""
+
 
 @router.post("/login", response_model=LoginResponse)
-async def login(req: LoginRequest, db: Session = Depends(get_db)):
-    """用户登录"""
+async def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    ip = _client_ip(request)
+    if login_limiter.is_blocked(ip, req.username):
+        raise HTTPException(status_code=429, detail="登录失败次数过多，请稍后再试")
+
     user = db.query(User).filter(User.username == req.username).first()
-    
-    if not user:
+
+    if not user or not verify_password(req.password, user.password_hash):
+        login_limiter.record_failure(ip, req.username)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
-    
-    if user.password_hash != hash_password(req.password):
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
-    
-    # 生成 token
+
+    login_limiter.reset(ip, req.username)
+
+    if needs_rehash(user.password_hash):
+        user.password_hash = hash_password(req.password)
+
     token = generate_token()
-    active_tokens[token] = {
-        "user_id": user.id,
-        "username": user.username,
-        "expires": beijing_now() + timedelta(days=7)
-    }
-    
-    # 更新最后登录时间
+    create_session(user.id, user.username, token)
+
     user.last_login = beijing_now()
     db.commit()
-    
+
     return LoginResponse(
         success=True,
         message="登录成功",
         token=token,
-        username=user.username
+        username=user.username,
     )
 
+
 @router.post("/register", response_model=LoginResponse)
-async def register(req: RegisterRequest, db: Session = Depends(get_db)):
-    """用户注册（仅首次使用时可注册）"""
-    # 检查是否已有用户
+async def register(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+    ip = _client_ip(request)
+    if login_limiter.is_blocked(ip, req.username):
+        raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
+
+    # 空表 UPDATE 仍会拿到 SQLite 写锁，把 count 与 insert 放进同一事务
+    db.execute(text("UPDATE users SET id = id WHERE 0"))
     user_count = db.query(User).count()
-    if user_count > 0:
-        # 已有用户，需要管理员权限才能注册新用户
-        raise HTTPException(status_code=403, detail="注册已关闭，请联系管理员")
-    
-    # 检查用户名是否存在
+    access = evaluate_register_access(
+        user_count=user_count,
+        init_token_configured=settings.MTEAM_INIT_TOKEN,
+        provided_token=req.init_token,
+        client_host=ip,
+        bind_host=settings.HOST,
+    )
+    if not access.allowed:
+        login_limiter.record_failure(ip, req.username)
+        raise HTTPException(status_code=access.status_code, detail=access.detail)
+
     existing = db.query(User).filter(User.username == req.username).first()
     if existing:
+        login_limiter.record_failure(ip, req.username)
         raise HTTPException(status_code=400, detail="用户名已存在")
-    
-    # 创建用户
+
     user = User(
         username=req.username,
         password_hash=hash_password(req.password),
-        is_admin=True  # 首个用户为管理员
+        is_admin=True,
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        login_limiter.record_failure(ip, req.username)
+        raise HTTPException(status_code=409, detail="初始化未能完成，请刷新后重试")
     db.refresh(user)
-    
-    # 自动登录
+
+    login_limiter.reset(ip, req.username)
     token = generate_token()
-    active_tokens[token] = {
-        "user_id": user.id,
-        "username": user.username,
-        "expires": beijing_now() + timedelta(days=7)
-    }
-    
+    create_session(user.id, user.username, token)
+
     return LoginResponse(
         success=True,
         message="注册成功",
         token=token,
-        username=user.username
+        username=user.username,
     )
 
+
 @router.post("/logout")
-async def logout(token: str = ""):
-    """用户登出"""
-    if token in active_tokens:
-        del active_tokens[token]
+async def logout(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+):
+    """登出：只认 Authorization Bearer。"""
+    token = resolve_token_from_credentials(credentials)
+    try:
+        data = validate_token(token)
+        revoke_sessions_for_user(data["user_id"])
+    except HTTPException:
+        revoke_session(token)
     return {"success": True, "message": "已登出"}
 
+
 @router.get("/verify")
-async def verify_token(token: str = ""):
-    """验证 token"""
-    if token not in active_tokens:
-        raise HTTPException(status_code=401, detail="未登录或登录已过期")
-    
-    token_data = active_tokens[token]
-    if beijing_now() > token_data["expires"]:
-        del active_tokens[token]
-        raise HTTPException(status_code=401, detail="登录已过期")
-    
-    return {"success": True, "username": token_data["username"]}
+async def verify_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+):
+    """校验会话：只认 Authorization Bearer。"""
+    token = resolve_token_from_credentials(credentials)
+    data = validate_token(token)
+    return {"success": True, "username": data["username"]}
+
 
 @router.get("/check-init")
 async def check_init(db: Session = Depends(get_db)):
-    """检查是否需要初始化（注册首个用户）"""
     user_count = db.query(User).count()
-    return {"need_init": user_count == 0}
+    return {
+        "need_init": user_count == 0,
+    }

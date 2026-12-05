@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, Float, DateTime, ForeignKey, Text, JSON, Index
+from sqlalchemy import Column, Integer, String, Boolean, Float, DateTime, ForeignKey, Text, JSON, Index, UniqueConstraint
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone, timedelta
 from database import Base
@@ -16,9 +16,9 @@ class Account(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(100), unique=True, index=True)
-    password = Column(String(200), nullable=True)  # 可选，加密存储
-    api_key = Column(String(100), nullable=True)  # API Token (推荐)
-    cookies = Column(Text, nullable=True)  # 登录后的cookies
+    password = Column(Text, nullable=True)  # 可选；应用层 Fernet 密文（enc:v1:）
+    api_key = Column(Text, nullable=True)  # API Token；应用层 Fernet 密文（enc:v1:）
+    cookies = Column(Text, nullable=True)  # 遗留字段，当前账号 API 未使用；若有值则随启动转密文
     uid = Column(String(50), nullable=True)  # M-Team 用户ID
     is_active = Column(Boolean, default=True)
     last_login = Column(DateTime, nullable=True)
@@ -95,7 +95,7 @@ class Downloader(Base):
     host = Column(String(200))
     port = Column(Integer)
     username = Column(String(100), nullable=True)
-    password = Column(String(200), nullable=True)
+    password = Column(Text, nullable=True)  # 应用层 Fernet 密文（enc:v1:）
     use_ssl = Column(Boolean, default=False)  # 是否使用 HTTPS
     is_active = Column(Boolean, default=True)
     
@@ -143,8 +143,20 @@ class DownloadHistory(Base):
     
     # 添加复合索引，优化常见查询
     __table_args__ = (
+        UniqueConstraint('account_id', 'torrent_id', name='uq_history_account_torrent'),
         Index('idx_account_created', 'account_id', 'created_at'),  # 按账号和时间查询
         Index('idx_status_created', 'status', 'created_at'),       # 按状态和时间查询
         Index('idx_downloader_status', 'downloader_id', 'status'), # 同步状态时使用
     )
     downloader = relationship("Downloader")
+
+
+class AuthSession(Base):
+    """登录会话（落库，重启不掉线，带 TTL）"""
+    __tablename__ = "auth_sessions"
+
+    token = Column(String(64), primary_key=True)
+    user_id = Column(Integer, index=True)
+    username = Column(String(50), index=True)
+    expires_at = Column(DateTime, index=True)
+    created_at = Column(DateTime, default=beijing_now)

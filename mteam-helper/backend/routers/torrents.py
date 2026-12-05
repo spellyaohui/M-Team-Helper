@@ -3,13 +3,17 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional, List
-from datetime import datetime
 
 from database import get_db
-from models import Account, DownloadHistory
+from models import Account, DownloadHistory, beijing_now
 from services.scraper import MTeamAPI, parse_torrent
 from services.downloader import get_torrent_info, normalize_torrent_status
 from config import TORRENT_DIR
+from utils.beijing_time import parse_to_beijing_naive
+from utils.path_safety import torrent_path_in_dir
+from utils.torrent_files import discard_torrent_file
+from utils.logger import api_logger as logger
+from utils.history_records import commit_history_or_cleanup_orphan, is_reusable_status
 
 router = APIRouter(prefix="/torrents", tags=["种子管理"])
 
@@ -160,7 +164,8 @@ async def get_metadata(
             else:
                 result_data[metadata_type] = {"error": result.get("error")}
         except Exception as e:
-            result_data[metadata_type] = {"error": str(e)}
+            logger.exception("获取种子元数据失败: %s", e)
+            result_data[metadata_type] = {"error": "获取失败"}
     
     return {"success": True, "data": result_data}
 
@@ -218,7 +223,7 @@ async def push_to_downloader(
                 db.commit()
                 db.refresh(latest_history)
 
-        if latest_status not in ["deleted", "expired_deleted", "dynamic_deleted", "unregistered_deleted", "failed"]:
+        if not is_reusable_status(latest_status):
             raise HTTPException(status_code=409, detail=f"种子已在下载器中，当前状态：{latest_status}")
     
     api = MTeamAPI(account.api_key)
@@ -228,8 +233,11 @@ async def push_to_downloader(
     if not torrent_content:
         raise HTTPException(status_code=500, detail="下载种子文件失败")
     
-    # 保存种子文件
-    torrent_path = TORRENT_DIR / f"{data.torrent_id}.torrent"
+    # 保存种子文件（torrent_id 必须是安全文件名）
+    try:
+        torrent_path = torrent_path_in_dir(TORRENT_DIR, data.torrent_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法的种子 ID")
     torrent_path.write_bytes(torrent_content)
     
     # 推送到下载器
@@ -249,35 +257,47 @@ async def push_to_downloader(
     if detail_result["success"]:
         torrent_data = parse_torrent(detail_result["data"])
     
-    # 解析促销到期时间
-    discount_end_time = None
-    if torrent_data.get("discount_end_time"):
-        try:
-            ts = torrent_data["discount_end_time"]
-            if isinstance(ts, (int, float)):
-                discount_end_time = datetime.fromtimestamp(ts / 1000 if ts > 1e10 else ts)
-            elif isinstance(ts, str):
-                discount_end_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except Exception as e:
-            print(f"[Push] 解析促销到期时间失败: {e}")
+    discount_end_time = parse_to_beijing_naive(torrent_data.get("discount_end_time"))
     
-    # 记录下载历史
-    history = DownloadHistory(
-        account_id=data.account_id,
-        torrent_id=data.torrent_id,
-        torrent_name=torrent_data.get("name", f"种子_{data.torrent_id}"),
-        torrent_size=torrent_data.get("size", 0),
-        rule_id=None,
-        downloader_id=data.downloader_id,
-        status="downloading",
+    # 记录下载历史（唯一约束下复用已删除/失败的旧行）
+    if latest_history:
+        history = latest_history
+        history.torrent_name = torrent_data.get("name", f"种子_{data.torrent_id}")
+        history.torrent_size = torrent_data.get("size", 0)
+        history.rule_id = None
+        history.downloader_id = data.downloader_id
+        history.status = "downloading"
+        history.info_hash = info_hash
+        history.discount_type = torrent_data.get("discount")
+        history.discount_end_time = discount_end_time
+        history.images = torrent_data.get("images")
+        history.created_at = beijing_now()
+    else:
+        history = DownloadHistory(
+            account_id=data.account_id,
+            torrent_id=data.torrent_id,
+            torrent_name=torrent_data.get("name", f"种子_{data.torrent_id}"),
+            torrent_size=torrent_data.get("size", 0),
+            rule_id=None,
+            downloader_id=data.downloader_id,
+            status="downloading",
+            info_hash=info_hash,
+            discount_type=torrent_data.get("discount"),
+            discount_end_time=discount_end_time,
+            images=torrent_data.get("images")
+        )
+        db.add(history)
+    saved = await commit_history_or_cleanup_orphan(
+        db,
         info_hash=info_hash,
-        discount_type=torrent_data.get("discount"),
-        discount_end_time=discount_end_time,
-        images=torrent_data.get("images")
+        downloader=downloader,
+        torrent_name=history.torrent_name,
     )
-    db.add(history)
-    db.commit()
-    
+    if not saved:
+        raise HTTPException(status_code=409, detail="该种子已存在下载记录")
+
+    discard_torrent_file(torrent_path)
+
     return {
         "success": True,
         "message": "推送成功",
@@ -370,8 +390,11 @@ async def download_torrent(
     if not torrent_content:
         raise HTTPException(status_code=500, detail="下载种子文件失败")
     
-    # 保存到本地
-    torrent_path = TORRENT_DIR / f"{torrent_id}.torrent"
+    # 保存到本地（torrent_id 必须是安全文件名）
+    try:
+        torrent_path = torrent_path_in_dir(TORRENT_DIR, torrent_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法的种子 ID")
     torrent_path.write_bytes(torrent_content)
     
     return Response(

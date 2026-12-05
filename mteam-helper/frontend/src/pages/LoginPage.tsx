@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { App, Form, Input, Button, Card, Typography, theme, ConfigProvider } from 'antd';
 import { UserOutlined, LockOutlined, RocketOutlined } from '@ant-design/icons';
 import { authApi } from '../api';
+import { describeRequestError } from '../utils/requestError';
 
 const { Text } = Typography;
 
@@ -20,16 +21,19 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
   const { token } = theme.useToken();
 
   useEffect(() => {
-    // 检查是否需要初始化
-    authApi.checkInit().then(res => {
-      setNeedInit(res.data.need_init);
-      if (res.data.need_init) {
-        setIsRegister(true);
-      }
-    });
-  }, []);
+    authApi.checkInit()
+      .then(res => {
+        setNeedInit(res.data.need_init);
+        if (res.data.need_init) {
+          setIsRegister(true);
+        }
+      })
+      .catch((e: any) => {
+        message.error(describeRequestError(e, '检查初始化状态失败'));
+      });
+  }, [message]);
 
-  const handleSubmit = async (values: { username: string; password: string }) => {
+  const handleSubmit = async (values: { username: string; password: string; init_token?: string }) => {
     setLoading(true);
     try {
       const api = isRegister ? authApi.register : authApi.login;
@@ -42,7 +46,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
         onLogin(res.data.token, res.data.username);
       }
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '操作失败');
+      message.error(describeRequestError(e, '操作失败'));
     }
     setLoading(false);
   };
@@ -102,8 +106,11 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
             
             <Form.Item 
               name="password" 
-              rules={[{ required: true, message: '请输入密码' }]}
-              style={{ marginBottom: 32 }}
+              rules={[
+                { required: true, message: '请输入密码' },
+                { min: 8, message: '密码至少 8 位' },
+              ]}
+              style={{ marginBottom: isRegister && needInit ? 16 : 32 }}
             >
               <Input.Password 
                 prefix={<LockOutlined style={{ color: token.colorTextSecondary }} />} 
@@ -112,6 +119,19 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 style={{ background: 'rgba(0,0,0,0.04)' }}
               />
             </Form.Item>
+
+            {isRegister && needInit && (
+              <Form.Item
+                name="init_token"
+                style={{ marginBottom: 32 }}
+              >
+                <Input.Password
+                  placeholder="安装令牌（若已配置）"
+                  variant="borderless"
+                  style={{ background: 'rgba(0,0,0,0.04)' }}
+                />
+              </Form.Item>
+            )}
             
             <Form.Item>
               <Button 

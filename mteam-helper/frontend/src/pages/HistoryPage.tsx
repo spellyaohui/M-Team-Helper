@@ -3,6 +3,8 @@ import { App, Table, Button, Select, Tag, Popconfirm, Space, Tooltip, Modal, Upl
 import { DeleteOutlined, ClearOutlined, SyncOutlined, InfoCircleOutlined, UploadOutlined, InboxOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { accountApi, historyApi, downloaderApi } from '../api';
+import { formatBytes } from '../utils/formatBytes';
+import { useTableHeight } from '../hooks/useTableHeight';
 
 const { Dragger } = Upload;
 
@@ -21,14 +23,6 @@ interface History {
 }
 
 const PAGE_SIZE = 20;
-
-const formatBytes = (bytes: number) => {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-};
 
 const statusMap: Record<string, { text: string; color: string }> = {
   pending: { text: '等待中', color: 'orange' },
@@ -74,28 +68,7 @@ export default function HistoryPage() {
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
   const [uploadForm] = Form.useForm();
 
-  // 动态计算表格高度
-  const [tableHeight, setTableHeight] = useState(500);
-  const tableContainerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    // 使用 ResizeObserver 监听容器高度变化
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        // 减去表头高度 (~55px) 和分页器高度 (~64px) 及预留缓冲
-        const height = entry.contentRect.height - 130;
-        setTableHeight(Math.max(200, height));
-      }
-    });
-
-    if (tableContainerRef.current) {
-      resizeObserver.observe(tableContainerRef.current);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
+  const { containerRef: tableContainerRef, tableHeight } = useTableHeight(130);
 
   useEffect(() => {
     accountApi.list().then(res => setAccounts(res.data));
@@ -136,7 +109,6 @@ export default function HistoryPage() {
     let interval: number;
     let idleId: number | null = null;
     let idleTimeout: number | null = null;
-    let lastSyncTime = Date.now();
     let isUserInteracting = false;
     
     // 监听用户交互
@@ -169,15 +141,7 @@ export default function HistoryPage() {
           return;
         }
 
-        const now = Date.now();
-
         try {
-          // 只有超过 5 分钟才执行状态同步，否则只刷新列表
-          if (now - lastSyncTime > 300000) { // 5分钟
-            await historyApi.syncStatus(false);
-            lastSyncTime = now;
-          }
-
           await fetchHistory(page, accountId, pageSize);
         } catch (e) {
           console.error('自动刷新失败:', e);
@@ -378,7 +342,7 @@ export default function HistoryPage() {
       width: 300,
       ellipsis: true,
     },
-    { title: '大小', dataIndex: 'torrent_size', key: 'torrent_size', render: formatBytes, width: 100 },
+    { title: '大小', dataIndex: 'torrent_size', key: 'torrent_size', render: (v: number) => formatBytes(v), width: 100 },
     { 
       title: '账号', 
       dataIndex: 'account_id', 
