@@ -14,6 +14,10 @@ from utils.secret_box import decrypt_secret
 
 SNAPSHOT_TTL_SECONDS = 20.0
 
+
+class SnapshotStale(RuntimeError):
+    """刷新过程中快照已作废。这个结果不能写回缓存，也不能交给删种判断。"""
+
 # qB 队列占用：含暂停、排队、停滞。用于 max_downloading。
 QB_QUEUE_STATES = {
     "downloading",
@@ -106,11 +110,17 @@ def _qb_key(downloader) -> tuple:
     )
 
 
+def connection_identity(downloader) -> tuple:
+    """地址、端口、账号和密码。缓存和删种复核都用它区分旧连接。"""
+    return _qb_key(downloader)
+
+
 def _snapshot_key(downloader) -> tuple:
+    identity = connection_identity(downloader)
     downloader_id = getattr(downloader, "id", None)
     if downloader_id is not None:
-        return ("id", int(downloader_id))
-    return ("ephemeral",) + _qb_key(downloader)
+        return ("id", int(downloader_id), identity)
+    return ("ephemeral", identity)
 
 
 def _op_lock(key: tuple) -> threading.Lock:
@@ -350,14 +360,31 @@ def get_qb_snapshot(downloader, max_age: float = SNAPSHOT_TTL_SECONDS, force: bo
         payload = _build_snapshot(downloader)
         with _guard:
             if _generation_locked(key) != seen:
-                logger.info("[Downloader] 快照刷新期间已失效，不写回缓存")
-                return payload
+                logger.info("[Downloader] 快照刷新期间已失效，丢弃本次结果")
+                raise SnapshotStale("快照在刷新期间已失效")
             _snapshots[key] = (time.monotonic(), payload)
         return payload
+
+
+def lookup_torrent_live(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
+    """按哈希读一颗种子。复用登录会话，不拉全量列表，也不读服务器统计。"""
+    wanted = (info_hash or "").lower()
+    if not wanted:
+        return None
+
+    def run(client):
+        return list(client.torrents_info(torrent_hashes=info_hash) or [])
+
+    for item in qb_call(downloader, run):
+        if (getattr(item, "hash", "") or "").lower() == wanted:
+            return _torrent_dict(item)
+    return None
 
 
 def lookup_torrent(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:
     if not info_hash:
         return None
-    snapshot = get_qb_snapshot(downloader, force=fresh)
+    if fresh:
+        return lookup_torrent_live(downloader, info_hash)
+    snapshot = get_qb_snapshot(downloader, force=False)
     return snapshot["by_hash"].get(info_hash.lower())

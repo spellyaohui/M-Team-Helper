@@ -127,19 +127,59 @@ def test_snapshot_single_flight(monkeypatch):
 
 
 def test_invalidate_during_refresh_does_not_restore_snapshot(monkeypatch):
-    """刷新过程中失效后，旧快照不能再写回缓存。"""
+    """刷新过程中失效后，旧结果不能写回缓存，也不能返回给调用方。"""
+    import pytest
+
     calls = {"login": 0, "info": 0}
     downloader = _downloader()
 
     class Slow(_Client):
         def torrents_info(self):
             self.calls["info"] += 1
-            qb_pool.invalidate_snapshot(downloader)
+            if self.calls["info"] == 1:
+                qb_pool.invalidate_snapshot(downloader)
             return [_Torrent()]
 
     monkeypatch.setattr(qb_pool, "_new_client", lambda _downloader: Slow(calls))
     qb_pool.reset_for_tests()
-    qb_pool.get_qb_snapshot(downloader)
+    with pytest.raises(qb_pool.SnapshotStale):
+        qb_pool.get_qb_snapshot(downloader)
     qb_pool.get_qb_snapshot(downloader)
     assert calls["info"] == 2
+    qb_pool.reset_for_tests()
+
+
+def test_snapshot_identity_includes_connection(monkeypatch):
+    calls = {"login": 0, "info": 0}
+    monkeypatch.setattr(qb_pool, "_new_client", lambda _downloader: _Client(calls))
+    qb_pool.reset_for_tests()
+    old = _downloader()
+    old.host = "old.example"
+    new = _downloader()
+    new.host = "new.example"
+    qb_pool.get_qb_snapshot(old)
+    qb_pool.get_qb_snapshot(new)
+    assert calls["info"] == 2
+    qb_pool.reset_for_tests()
+
+
+def test_fresh_lookup_reads_one_hash_without_server_stats(monkeypatch):
+    calls = {"login": 0, "info": 0, "main": 0, "hashes": []}
+
+    class HashClient(_Client):
+        def torrents_info(self, torrent_hashes=None):
+            self.calls["info"] += 1
+            self.calls["hashes"].append(torrent_hashes)
+            return [_Torrent()]
+
+        def sync_maindata(self):
+            self.calls["main"] += 1
+            return {"server_state": {}}
+
+    monkeypatch.setattr(qb_pool, "_new_client", lambda _downloader: HashClient(calls))
+    qb_pool.reset_for_tests()
+    found = qb_pool.lookup_torrent(_downloader(), "ABC", fresh=True)
+    assert found["hash"] == "ABC"
+    assert calls["hashes"] == ["ABC"]
+    assert calls["main"] == 0
     qb_pool.reset_for_tests()
