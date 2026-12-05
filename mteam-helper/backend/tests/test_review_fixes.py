@@ -686,7 +686,8 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
 
     def still(_downloader):
         checks["n"] += 1
-        return checks["n"] == 1
+        # 每颗种子在复核前、复核后各查一次。第一颗两次都通过，第二颗开始时停用。
+        return checks["n"] <= 2
 
     async def listing(_downloader, fresh=False):
         return [
@@ -1209,6 +1210,46 @@ def test_capacity_delete_rechecks_keep_tag_on_qb(monkeypatch):
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
     asyncio.run(check_dynamic_delete())
     assert deleted == ["b"]
+    db.close()
+
+
+def test_capacity_delete_stops_if_disabled_during_recheck(monkeypatch):
+    """异步复核期间停用下载器后，不再删除当前种子，也不再删后面的种子。"""
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    _enable_capacity(db, downloader)
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
+    db.commit()
+    deleted = []
+    rows = [_completed("a", 1), _completed("b", 2)]
+    accepts = {"ok": True}
+
+    async def listing(_downloader, fresh=False):
+        return rows
+
+    def lookup(_downloader, info_hash, fresh=False):
+        accepts["ok"] = False
+        return dict(next(item for item in rows if item["hash"] == info_hash))
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.lookup_torrent", lookup)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr(
+        "services.scheduler.downloader_still_accepts_automation",
+        lambda *_args, **_kwargs: accepts["ok"],
+    )
+    asyncio.run(check_dynamic_delete())
+    assert deleted == []
     db.close()
 
 

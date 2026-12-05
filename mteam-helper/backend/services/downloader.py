@@ -884,6 +884,9 @@ async def delete_torrents_by_free_space(
                     continue
                 if not allowed:
                     continue
+                if allow_delete is not None and not allow_delete():
+                    logger.info("[DynamicDelete] 下载器已停用或连接已变更，停止后续删除")
+                    break
             
             torrent_size_gb = torrent["size"] / (1024 ** 3)
             logger.info(f"[DynamicDelete] 正在删除: {torrent['name']} ({torrent_size_gb:.2f} GB)")
