@@ -1080,7 +1080,10 @@ async def check_dynamic_delete():
             logger.info(f" 动态删种功能已启用，但未指定下载器，跳过")
             return
         
-        logger.info(f" 开始检查动态删种，最大容量: {auto_delete_config['max_capacity_gb']} GB，最小容量: {auto_delete_config['min_capacity_gb']} GB")
+        logger.info(
+            f" 开始检查动态删种，容量阈值: {auto_delete_config['max_capacity_gb']} GB，"
+            f"剩余容量: {auto_delete_config['min_capacity_gb']} GB"
+        )
         
         # 获取指定的下载器
         downloader = db.query(Downloader).filter(
@@ -1095,31 +1098,31 @@ async def check_dynamic_delete():
         try:
             logger.info(f" 检查下载器: {downloader.name}")
             
-            # 用种子总体积判断，不用磁盘剩余空间。
-            # max_capacity_gb：总体积超过这个值才开始删
-            # min_capacity_gb：删到总体积降到这个值附近就停
+            # 容量看的是全部种子的占用体积，不是磁盘空闲空间。
+            # max_capacity_gb：占用达到这个值就开始删
+            # min_capacity_gb：一直删到占用降到这个剩余容量
             all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
             if not all_torrents:
                 logger.info(f" 下载器 {downloader.name} 没有种子")
                 return
 
             total_size_gb = sum(int(item.get("size") or 0) for item in all_torrents) / (1024 ** 3)
-            trigger_threshold_gb = auto_delete_config["max_capacity_gb"]
-            target_size_gb = auto_delete_config["min_capacity_gb"]
+            trigger_threshold_gb = float(auto_delete_config["max_capacity_gb"])
+            target_size_gb = float(auto_delete_config["min_capacity_gb"])
 
-            logger.info(f" 下载器 {downloader.name} 种子总体积 {total_size_gb:.2f} GB")
-            logger.info(f" 触发阈值: 总体积 > {trigger_threshold_gb} GB, 目标体积: {target_size_gb} GB")
+            logger.info(f" 下载器 {downloader.name} 当前种子占用 {total_size_gb:.2f} GB")
 
-            if total_size_gb <= trigger_threshold_gb:
+            if total_size_gb < trigger_threshold_gb:
                 logger.info(
-                    f" 下载器 {downloader.name} 种子总体积未超阈值"
-                    f"（{total_size_gb:.2f} <= {trigger_threshold_gb} GB），跳过"
+                    f" 下载器 {downloader.name} 占用未到容量阈值"
+                    f"（{total_size_gb:.2f} < {trigger_threshold_gb} GB），跳过"
                 )
                 return
 
             need_to_free_gb = total_size_gb - target_size_gb
             logger.info(
-                f" 下载器 {downloader.name} 种子总体积超过阈值，需要释放 {need_to_free_gb:.2f} GB"
+                f" 下载器 {downloader.name} 占用已达到容量阈值 {trigger_threshold_gb} GB，"
+                f"开始删除，直到占用降到剩余容量 {target_size_gb} GB，需要释放 {need_to_free_gb:.2f} GB"
             )
 
             # 只删本程序按筛选规则推送、并且能对上下载记录的种子。

@@ -29,8 +29,8 @@ class AutoDeleteSettings(BaseModel):
     downloader_id: Optional[int] = None  # 指定下载器ID，None表示所有下载器
     # 新增：动态删种设置
     enable_dynamic_delete: bool = False  # 是否启用动态删种
-    max_capacity_gb: float = 1000.0  # 最大容量阈值（GB）
-    min_capacity_gb: float = 800.0   # 最小容量阈值（GB）
+    max_capacity_gb: float = 1000.0  # 容量阈值（GB）：种子占用达到后开始删
+    min_capacity_gb: float = 800.0   # 剩余容量（GB）：删到种子占用降到这个值
     delete_strategy: str = "oldest_first"  # 删除策略：oldest_first(最旧优先), largest_first(最大优先), lowest_ratio(最低分享率优先)
     # 新增：自动删除被站点删除的种子
     auto_delete_unregistered: bool = False  # 是否自动删除被站点删除的种子（Tracker 返回 unregistered）
@@ -118,7 +118,7 @@ async def update_auto_delete_settings(
         if settings.max_capacity_gb <= settings.min_capacity_gb:
             raise HTTPException(
                 status_code=400,
-                detail="最大容量阈值必须大于最小容量阈值"
+                detail="容量阈值必须大于剩余容量"
             )
         if settings.min_capacity_gb <= 0 or settings.max_capacity_gb <= 0:
             raise HTTPException(

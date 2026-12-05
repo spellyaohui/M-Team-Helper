@@ -983,7 +983,7 @@ const SettingsPage: React.FC = () => {
           <Divider style={{ margin: '32px 0 24px 0' }}>
             <Space>
               <span style={{ fontSize: '16px', fontWeight: 500 }}>动态删种设置</span>
-              <Tooltip title="根据容量阈值自动删除种子，防止磁盘空间不足">
+              <Tooltip title="种子占用达到容量阈值后开始删除，直到占用降到剩余容量">
                 <InfoCircleOutlined style={{ color: token.colorPrimary }} />
               </Tooltip>
             </Space>
@@ -993,8 +993,8 @@ const SettingsPage: React.FC = () => {
             title="动态删种说明"
             description={
               <div>
-                <p>动态删种需要指定下载器。当这个下载器里的种子总体积超过最大容量阈值时，会按策略删除，直到总体积降到最小容量阈值。要释放的体积 = 种子总体积 − 最小容量阈值。</p>
-                <p>只会删除本程序按筛选规则推送、并且能对上下载记录的种子。在下载器里手动添加的种子不会被删。规则里填了标签，并且打开了「检查标签匹配」时，只删除带这些标签的种子。</p>
+                <p>看的是这个下载器里全部种子的占用体积，不是磁盘空闲空间。占用达到「容量阈值」就开始删，一直删到占用降到「剩余容量」。这次实际删掉的体积 = 当时的占用 − 剩余容量。两个阈值相减，只是它们之间的间隔，不是每次固定删除量。</p>
+                <p>只会删除本程序按筛选规则推送、并且已经完成的种子。手动添加的种子不会被删。如果这些种子不够，占用可能仍然高于剩余容量。</p>
                 <p>删除顺序由删除策略决定，每 30 分钟检查一次。</p>
               </div>
             }
@@ -1089,12 +1089,12 @@ const SettingsPage: React.FC = () => {
               <Form.Item
                 label={
                   <Space>
-                    <span>最大容量阈值</span>
+                    <span>容量阈值</span>
                     <Text type="secondary">(GB)</Text>
                   </Space>
                 }
                 name="max_capacity_gb"
-                tooltip="超过此容量时开始删种"
+                tooltip="种子占用达到这个值就开始删除"
               >
                 <InputNumber<number>
                   min={1}
@@ -1112,12 +1112,12 @@ const SettingsPage: React.FC = () => {
               <Form.Item
                 label={
                   <Space>
-                    <span>最小容量阈值</span>
+                    <span>剩余容量</span>
                     <Text type="secondary">(GB)</Text>
                   </Space>
                 }
                 name="min_capacity_gb"
-                tooltip="删种至此容量后停止"
+                tooltip="一直删到种子占用降到这个值。这是要留下的种子体积，不是磁盘空闲空间"
               >
                 <InputNumber<number>
                   min={1}
@@ -1137,18 +1137,22 @@ const SettingsPage: React.FC = () => {
                 style={{ height: '100%' }}
                 styles={{ body: { padding: '12px 16px' } }}
               >
-                <Text type="secondary" style={{ fontSize: '12px' }}>删除容量范围</Text>
+                <Text type="secondary" style={{ fontSize: '12px' }}>删除怎么停</Text>
                 <div style={{ marginTop: '4px' }}>
                   <Form.Item noStyle shouldUpdate>
-                    {({ getFieldValue }) => (
-                      <Text strong style={{ color: token.colorPrimary, fontSize: '18px' }}>
-                        {(getFieldValue('max_capacity_gb') || 1000) - (getFieldValue('min_capacity_gb') || 800)} GB
-                      </Text>
-                    )}
+                    {({ getFieldValue }) => {
+                      const trigger = getFieldValue('max_capacity_gb') || 1000;
+                      const remain = getFieldValue('min_capacity_gb') || 800;
+                      return (
+                        <Text strong style={{ color: token.colorPrimary, fontSize: '14px' }}>
+                          占用到 {trigger} GB 开始删，删到还剩 {remain} GB
+                        </Text>
+                      );
+                    }}
                   </Form.Item>
                 </div>
                 <Text type="secondary" style={{ fontSize: '11px' }}>
-                  每次最多删除的容量
+                  实际删除量看当时的占用，不是这两个数的差
                 </Text>
               </Card>
             </Col>

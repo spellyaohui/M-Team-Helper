@@ -740,6 +740,96 @@ def test_dynamic_delete_skips_torrents_without_rule_history(monkeypatch):
     db.close()
 
 
+def test_dynamic_delete_frees_down_to_remaining_capacity(monkeypatch):
+    """占用超过容量阈值时，释放量是当前占用减剩余容量，不是两个阈值的差。"""
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 2,
+            "min_capacity_gb": 1,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    for info_hash in ("a", "b", "c"):
+        _bind_managed_history(db, downloader, rule, info_hash)
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 1, "ratio": 1, "tags": []},
+            {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
+            {"hash": "c", "name": "three", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 3, "ratio": 1, "tags": []},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["a", "b"]
+    db.close()
+
+
+def test_dynamic_delete_starts_when_usage_reaches_threshold(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 2,
+            "min_capacity_gb": 1,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 1, "ratio": 1, "tags": []},
+            {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["a"]
+    db.close()
+
+
 def test_unregistered_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
     import json
     from models import SystemSettings
