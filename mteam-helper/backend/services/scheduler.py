@@ -59,14 +59,20 @@ def downloader_still_accepts_automation(downloader) -> bool:
         probe.close()
 
 
-def take_automation_downloader(downloader_id):
-    """取出当前仍启用的下载器，并脱离会话，供马上发出的推送使用。"""
+def take_automation_downloader(downloader_id, original=None):
+    """取出当前仍启用、且连接身份未变的下载器，供马上发出的推送使用。
+
+    original 是任务开始时看到的下载器。地址或类型变了就取消推送，
+    避免用旧队列判断把种子推到新地址。
+    """
     if not downloader_id:
         return None
     probe = SessionLocal()
     try:
         current = load_automation_downloader(probe, downloader_id)
         if current is None:
+            return None
+        if original is not None and connection_identity(current) != connection_identity(original):
             return None
         probe.expunge(current)
         return current
@@ -303,15 +309,18 @@ def get_rule_ordering():
 
 async def process_favorite_rule(rule: FilterRule, account: Account, db: Session):
     """处理单条收藏监控规则"""
-    if rule.downloader_id and load_automation_downloader(db, rule.downloader_id) is None:
-        logger.info(f"收藏监控规则 '{rule.name}' 的下载器已停用或不存在，跳过")
-        return
+    bound_downloader = None
+    if rule.downloader_id:
+        bound_downloader = load_automation_downloader(db, rule.downloader_id)
+        if bound_downloader is None:
+            logger.info(f"收藏监控规则 '{rule.name}' 的下载器已停用或不存在，跳过")
+            return
 
     api = MTeamAPI(account.api_key)
     queue_base = None
     favorite_pushed = 0
     if rule.downloader_id and rule.max_downloading:
-        queue_downloader = load_automation_downloader(db, rule.downloader_id)
+        queue_downloader = bound_downloader
         if queue_downloader:
             try:
                 queue_base = await get_downloading_count(queue_downloader)
@@ -383,7 +392,7 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
         info_hash = None
         downloader = None
         if rule.downloader_id:
-            downloader = take_automation_downloader(rule.downloader_id)
+            downloader = take_automation_downloader(rule.downloader_id, original=bound_downloader)
             if downloader is None:
                 logger.info(f"收藏种子推送前下载器已停用，跳过且不记历史: {torrent['name']}")
                 discard_torrent_file(torrent_path)
@@ -577,15 +586,19 @@ async def auto_download_torrents():
                 continue
 
             # 停用的下载器不参与自动下载。手动操作不受此限制。
-            if rule.downloader_id and load_automation_downloader(db, rule.downloader_id) is None:
-                logger.info(f"规则 '{rule.name}' 的下载器已停用或不存在，跳过")
-                continue
+            # bound_downloader 固定为本轮开始时的连接，后面推送必须还是这一份。
+            bound_downloader = None
+            if rule.downloader_id:
+                bound_downloader = load_automation_downloader(db, rule.downloader_id)
+                if bound_downloader is None:
+                    logger.info(f"规则 '{rule.name}' 的下载器已停用或不存在，跳过")
+                    continue
 
             # 提前检查下载队列限制，避免不必要的网站访问
             queue_base = None
             if rule.downloader_id and rule.max_downloading:
-                downloader = load_automation_downloader(db, rule.downloader_id)
-                
+                downloader = bound_downloader
+
                 if downloader:
                     try:
                         current_downloading = await get_downloading_count(downloader)
@@ -740,7 +753,9 @@ async def auto_download_torrents():
                     info_hash = None
                     downloader = None
                     if rule.downloader_id:
-                        downloader = take_automation_downloader(rule.downloader_id)
+                        downloader = take_automation_downloader(
+                            rule.downloader_id, original=bound_downloader
+                        )
                         if downloader is None:
                             logger.info(f"推送前下载器已停用，跳过且不记历史: {torrent['name']}")
                             discard_torrent_file(torrent_path)
@@ -1150,7 +1165,8 @@ async def check_dynamic_delete():
                 downloader,
                 filtered_torrents,
                 need_to_free_gb,
-                delete_strategy
+                delete_strategy,
+                allow_delete=lambda: downloader_still_accepts_automation(downloader),
             )
             
             # 更新下载历史状态
@@ -1243,6 +1259,9 @@ async def check_unregistered_torrents():
                         is_unregistered = flags.get(torrent.get("hash"), False)
 
                         if is_unregistered:
+                            if not downloader_still_accepts_automation(downloader):
+                                logger.info(f"下载器已停用或连接已变更，停止删除未注册种子: {downloader.name}")
+                                break
                             logger.info(f"发现被站点删除的种子: {torrent['name']}")
                             
                             # 删除种子（包含文件）

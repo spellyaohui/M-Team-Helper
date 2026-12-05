@@ -467,6 +467,167 @@ def test_auto_download_disabled_mid_task_does_not_write_history(monkeypatch):
     db.close()
 
 
+def test_connection_identity_includes_downloader_type():
+    from types import SimpleNamespace
+    from services.qb_pool import connection_identity
+
+    common = dict(use_ssl=False, host="127.0.0.1", port=8080, username="u", password="p")
+    qb = SimpleNamespace(type="qbittorrent", **common)
+    tr = SimpleNamespace(type="transmission", **common)
+    assert connection_identity(qb) != connection_identity(tr)
+
+
+def test_auto_download_rejects_connection_changed_mid_task(monkeypatch):
+    from services.scheduler import auto_download_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    db.add(FilterRule(
+        account_id=account.id,
+        name="普通",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+    ))
+    db.commit()
+    pushed = []
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            other = factory()
+            row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+            row.host = "10.0.0.8"
+            other.commit()
+            other.close()
+            return {
+                "success": True,
+                "data": {"data": [{"id": "99", "name": "movie", "size": 1}], "total": 1},
+            }
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(*_args, **_kwargs):
+        pushed.append(True)
+        return "abc"
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    asyncio.run(auto_download_torrents())
+    assert pushed == []
+    assert factory().query(DownloadHistory).count() == 0
+    db.close()
+
+
+def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 1,
+            "min_capacity_gb": 0,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+        }),
+    ))
+    db.commit()
+    deleted = []
+    checks = {"n": 0}
+
+    def still(_downloader):
+        checks["n"] += 1
+        return checks["n"] == 1
+
+    async def disk(_downloader, fresh=False):
+        return {"used_space_gb": 10, "free_space_gb": 1}
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 1, "ratio": 1, "tags": []},
+            {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_disk_space_info", disk)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["a"]
+    db.close()
+
+
+def test_unregistered_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_unregistered_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({"auto_delete_unregistered": True}),
+    ))
+    db.commit()
+    deleted = []
+    checks = {"n": 0}
+
+    def still(_downloader):
+        checks["n"] += 1
+        return checks["n"] == 1
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one"},
+            {"hash": "b", "name": "two"},
+        ]
+
+    async def flags(_downloader, hashes):
+        return {item: True for item in hashes}
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.check_torrents_unregistered", flags)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
+    asyncio.run(check_unregistered_torrents())
+    assert deleted == ["a"]
+    db.close()
+
+
 def test_placeholder_secrets_rejected():
     from utils.runtime_secrets import validate_runtime_secrets
 

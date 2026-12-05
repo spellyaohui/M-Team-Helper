@@ -734,7 +734,8 @@ async def delete_torrents_by_free_space(
     downloader, 
     torrents: List[Dict[str, Any]], 
     need_to_free_gb: float,
-    strategy: str = "oldest_first"
+    strategy: str = "oldest_first",
+    allow_delete=None,
 ) -> List[str]:
     """根据需要释放的空间删除种子
     
@@ -814,6 +815,9 @@ async def delete_torrents_by_free_space(
         for torrent in sorted_torrents:
             # 已释放足够空间，停止删除
             if freed_space_gb >= need_to_free_gb:
+                break
+            if allow_delete is not None and not allow_delete():
+                logger.info("[DynamicDelete] 下载器已停用或连接已变更，停止后续删除")
                 break
             
             torrent_size_gb = torrent["size"] / (1024 ** 3)

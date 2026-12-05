@@ -111,8 +111,8 @@ def _qb_key(downloader) -> tuple:
 
 
 def connection_identity(downloader) -> tuple:
-    """地址、端口、账号和密码。缓存和删种复核都用它区分旧连接。"""
-    return _qb_key(downloader)
+    """类型、协议、地址、端口、账号和密码。用来识别任务开始后连接有没有被改掉。"""
+    return (str(getattr(downloader, "type", "") or ""),) + _qb_key(downloader)
 
 
 def _snapshot_key(downloader) -> tuple:
