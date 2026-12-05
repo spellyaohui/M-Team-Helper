@@ -59,11 +59,11 @@ def downloader_still_accepts_automation(downloader) -> bool:
         probe.close()
 
 
-def take_automation_downloader(downloader_id, original=None):
+def take_automation_downloader(downloader_id, original_identity=None):
     """取出当前仍启用、且连接身份未变的下载器，供马上发出的推送使用。
 
-    original 是任务开始时看到的下载器。地址或类型变了就取消推送，
-    避免用旧队列判断把种子推到新地址。
+    original_identity 是任务开始时冻结的身份元组。提交历史会使 ORM 属性过期，
+    不能事后再从原对象读取，否则会把改过的新地址当成原来的连接。
     """
     if not downloader_id:
         return None
@@ -72,7 +72,7 @@ def take_automation_downloader(downloader_id, original=None):
         current = load_automation_downloader(probe, downloader_id)
         if current is None:
             return None
-        if original is not None and connection_identity(current) != connection_identity(original):
+        if original_identity is not None and connection_identity(current) != original_identity:
             return None
         probe.expunge(current)
         return current
@@ -310,11 +310,13 @@ def get_rule_ordering():
 async def process_favorite_rule(rule: FilterRule, account: Account, db: Session):
     """处理单条收藏监控规则"""
     bound_downloader = None
+    original_identity = None
     if rule.downloader_id:
         bound_downloader = load_automation_downloader(db, rule.downloader_id)
         if bound_downloader is None:
             logger.info(f"收藏监控规则 '{rule.name}' 的下载器已停用或不存在，跳过")
             return
+        original_identity = connection_identity(bound_downloader)
 
     api = MTeamAPI(account.api_key)
     queue_base = None
@@ -392,7 +394,9 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
         info_hash = None
         downloader = None
         if rule.downloader_id:
-            downloader = take_automation_downloader(rule.downloader_id, original=bound_downloader)
+            downloader = take_automation_downloader(
+                rule.downloader_id, original_identity=original_identity
+            )
             if downloader is None:
                 logger.info(f"收藏种子推送前下载器已停用，跳过且不记历史: {torrent['name']}")
                 discard_torrent_file(torrent_path)
@@ -586,13 +590,15 @@ async def auto_download_torrents():
                 continue
 
             # 停用的下载器不参与自动下载。手动操作不受此限制。
-            # bound_downloader 固定为本轮开始时的连接，后面推送必须还是这一份。
+            # original_identity 在任务开始时冻结，提交历史后不再从 ORM 重新读取。
             bound_downloader = None
+            original_identity = None
             if rule.downloader_id:
                 bound_downloader = load_automation_downloader(db, rule.downloader_id)
                 if bound_downloader is None:
                     logger.info(f"规则 '{rule.name}' 的下载器已停用或不存在，跳过")
                     continue
+                original_identity = connection_identity(bound_downloader)
 
             # 提前检查下载队列限制，避免不必要的网站访问
             queue_base = None
@@ -754,7 +760,7 @@ async def auto_download_torrents():
                     downloader = None
                     if rule.downloader_id:
                         downloader = take_automation_downloader(
-                            rule.downloader_id, original=bound_downloader
+                            rule.downloader_id, original_identity=original_identity
                         )
                         if downloader is None:
                             logger.info(f"推送前下载器已停用，跳过且不记历史: {torrent['name']}")

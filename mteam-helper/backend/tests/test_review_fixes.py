@@ -535,6 +535,86 @@ def test_auto_download_rejects_connection_changed_mid_task(monkeypatch):
     db.close()
 
 
+def _two_torrent_push_after_commit(monkeypatch, *, favorite):
+    """第一颗推送并提交历史后改地址，第二颗必须停在原来的连接身份上。"""
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    rule = FilterRule(
+        account_id=account.id,
+        name="两颗",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+        rule_type="favorite" if favorite else "normal",
+        monitor_favorites=favorite,
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    db.refresh(account)
+    pushed = []
+    items = [
+        {"id": "1", "name": "one", "size": 1, "is_free": True},
+        {"id": "2", "name": "two", "size": 1, "is_free": True},
+    ]
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            return {"success": True, "data": {"data": items, "total": 2}}
+
+        async def get_favorites(self, **_kwargs):
+            return {"success": True, "data": {"data": items}}
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(target, *_args, **_kwargs):
+        pushed.append(target.host)
+        if len(pushed) == 1:
+            other = factory()
+            row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+            row.host = "10.0.0.8"
+            other.commit()
+            other.close()
+        return f"hash-{len(pushed)}"
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    if favorite:
+        from services.scheduler import process_favorite_rule
+        asyncio.run(process_favorite_rule(rule, account, db))
+    else:
+        from services.scheduler import auto_download_torrents
+        asyncio.run(auto_download_torrents())
+    assert pushed == ["127.0.0.1"]
+    assert factory().query(DownloadHistory).count() == 1
+    db.close()
+
+
+def test_auto_download_second_torrent_keeps_frozen_identity(monkeypatch):
+    _two_torrent_push_after_commit(monkeypatch, favorite=False)
+
+
+def test_favorite_second_torrent_keeps_frozen_identity(monkeypatch):
+    _two_torrent_push_after_commit(monkeypatch, favorite=True)
+
+
 def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
     import json
     from models import SystemSettings
