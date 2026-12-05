@@ -10,7 +10,7 @@ import json
 from database import SessionLocal
 from models import Account, FilterRule, DownloadHistory, Downloader, SystemSettings, beijing_now
 from services.scraper import MTeamAPI, parse_torrent
-from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, get_downloader_total_size, delete_torrents_by_strategy, delete_torrents_by_free_space, get_disk_space_info, check_torrents_unregistered, normalize_torrent_status, torrent_is_completed
+from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, delete_torrents_by_free_space, check_torrents_unregistered, normalize_torrent_status, torrent_is_completed
 from services.qb_pool import connection_identity
 from services.rule_matcher import match_torrent
 from services.schedule_control import is_task_allowed, get_schedule_control, parse_hhmm_to_minutes
@@ -1095,71 +1095,70 @@ async def check_dynamic_delete():
         try:
             logger.info(f" 检查下载器: {downloader.name}")
             
-            # 获取磁盘空间信息
-            disk_info = await get_disk_space_info(downloader, fresh=True)
-            if not disk_info:
-                logger.info(f" 无法获取下载器 {downloader.name} 的磁盘空间信息")
-                return
-            
-            free_space_gb = disk_info.get("free_space_gb", 0)
-            used_space_gb = disk_info.get("used_space_gb", 0)  # 种子占用的空间
-            
-            # 配置含义：
-            # max_capacity_gb: 已用空间触发阈值，超过此值时开始删种
-            # min_capacity_gb: 删种后的目标已用空间
-            trigger_threshold_gb = auto_delete_config["max_capacity_gb"]
-            target_used_space_gb = auto_delete_config["min_capacity_gb"]
-            
-            logger.info(f" 下载器 {downloader.name} 磁盘状态: 种子占用 {used_space_gb:.2f} GB, 剩余 {free_space_gb:.2f} GB")
-            logger.info(f" 触发阈值: 已用 > {trigger_threshold_gb} GB, 目标已用: {target_used_space_gb} GB")
-            
-            # 检查是否需要删种：当已用空间 <= 触发阈值时，不需要删种
-            if used_space_gb <= trigger_threshold_gb:
-                logger.info(f" 下载器 {downloader.name} 已用空间未超阈值（{used_space_gb:.2f} <= {trigger_threshold_gb} GB），跳过")
-                return
-            
-            logger.info(f" 下载器 {downloader.name} 已用空间超过阈值（{used_space_gb:.2f} > {trigger_threshold_gb} GB），开始删种")
-            
-            # 计算需要释放的空间：目标是让已用空间降到 target_used_space_gb
-            need_to_free_gb = used_space_gb - target_used_space_gb
-            
-            logger.info(f" 需要释放空间: {need_to_free_gb:.2f} GB")
-            
-            # 获取所有种子详细信息
+            # 用种子总体积判断，不用磁盘剩余空间。
+            # max_capacity_gb：总体积超过这个值才开始删
+            # min_capacity_gb：删到总体积降到这个值附近就停
             all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
             if not all_torrents:
                 logger.info(f" 下载器 {downloader.name} 没有种子")
                 return
-            
-            # 过滤种子（根据删种范围和标签设置）
+
+            total_size_gb = sum(int(item.get("size") or 0) for item in all_torrents) / (1024 ** 3)
+            trigger_threshold_gb = auto_delete_config["max_capacity_gb"]
+            target_size_gb = auto_delete_config["min_capacity_gb"]
+
+            logger.info(f" 下载器 {downloader.name} 种子总体积 {total_size_gb:.2f} GB")
+            logger.info(f" 触发阈值: 总体积 > {trigger_threshold_gb} GB, 目标体积: {target_size_gb} GB")
+
+            if total_size_gb <= trigger_threshold_gb:
+                logger.info(
+                    f" 下载器 {downloader.name} 种子总体积未超阈值"
+                    f"（{total_size_gb:.2f} <= {trigger_threshold_gb} GB），跳过"
+                )
+                return
+
+            need_to_free_gb = total_size_gb - target_size_gb
+            logger.info(
+                f" 下载器 {downloader.name} 种子总体积超过阈值，需要释放 {need_to_free_gb:.2f} GB"
+            )
+
+            # 只删本程序按筛选规则推送、并且能对上下载记录的种子。
+            # 手动添加、或没有规则的记录，不进入删除集合。
             filtered_torrents = []
+            skipped_unmanaged = 0
             delete_scope = auto_delete_config.get("delete_scope", "all")
             check_tags = auto_delete_config.get("check_tags", True)
-            
+
             for torrent in all_torrents:
-                # 查找对应的下载历史记录
                 history_record = db.query(DownloadHistory).filter(
                     DownloadHistory.info_hash == torrent["hash"],
                     DownloadHistory.downloader_id == downloader.id
                 ).first()
-                
-                # 根据删种范围过滤
-                if history_record and history_record.rule_id:
-                    rule = db.query(FilterRule).filter(FilterRule.id == history_record.rule_id).first()
-                    if rule:
-                        if delete_scope == "normal" and rule.mode == "adult":
-                            continue  # 跳过成人种子
-                        elif delete_scope == "adult" and rule.mode == "normal":
-                            continue  # 跳过正常种子
-                        
-                        # 检查标签匹配
-                        if check_tags and rule.tags:
-                            rule_tags = set(rule.tags)
-                            torrent_tags = set(torrent.get("tags", []))
-                            if not rule_tags.intersection(torrent_tags):
-                                continue  # 标签不匹配，跳过
-                
+
+                if not history_record or not history_record.rule_id:
+                    skipped_unmanaged += 1
+                    continue
+
+                rule = db.query(FilterRule).filter(FilterRule.id == history_record.rule_id).first()
+                if not rule:
+                    skipped_unmanaged += 1
+                    continue
+
+                if delete_scope == "normal" and rule.mode == "adult":
+                    continue
+                elif delete_scope == "adult" and rule.mode == "normal":
+                    continue
+
+                if check_tags and rule.tags:
+                    rule_tags = set(rule.tags)
+                    torrent_tags = set(torrent.get("tags", []))
+                    if not rule_tags.intersection(torrent_tags):
+                        continue
+
                 filtered_torrents.append(torrent)
+
+            if skipped_unmanaged:
+                logger.info(f" 跳过 {skipped_unmanaged} 个非本程序规则管理的种子")
             
             if not filtered_torrents:
                 logger.info(f" 下载器 {downloader.name} 没有符合删除条件的种子")

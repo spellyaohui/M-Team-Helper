@@ -615,6 +615,37 @@ def test_favorite_second_torrent_keeps_frozen_identity(monkeypatch):
     _two_torrent_push_after_commit(monkeypatch, favorite=True)
 
 
+def _managed_rule(db, downloader, tags=None):
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    rule = FilterRule(
+        account_id=account.id,
+        name="动态",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+        tags=tags,
+    )
+    db.add(rule)
+    db.commit()
+    return rule
+
+
+def _bind_managed_history(db, downloader, rule, info_hash):
+    db.add(DownloadHistory(
+        account_id=rule.account_id,
+        torrent_id=f"t-{info_hash}-{uuid4().hex[:4]}",
+        torrent_name=info_hash,
+        torrent_size=1,
+        rule_id=rule.id,
+        downloader_id=downloader.id,
+        status="seeding",
+        info_hash=info_hash,
+    ))
+    db.commit()
+
+
 def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
     import json
     from models import SystemSettings
@@ -634,6 +665,9 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
             "check_tags": False,
         }),
     ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
     db.commit()
     deleted = []
     checks = {"n": 0}
@@ -641,9 +675,6 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
     def still(_downloader):
         checks["n"] += 1
         return checks["n"] == 1
-
-    async def disk(_downloader, fresh=False):
-        return {"used_space_gb": 10, "free_space_gb": 1}
 
     async def listing(_downloader, fresh=False):
         return [
@@ -656,12 +687,56 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
         return True
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
-    monkeypatch.setattr("services.scheduler.get_disk_space_info", disk)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
     monkeypatch.setattr("services.downloader.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
     asyncio.run(check_dynamic_delete())
     assert deleted == ["a"]
+    db.close()
+
+
+def test_dynamic_delete_skips_torrents_without_rule_history(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 1,
+            "min_capacity_gb": 0,
+            "delete_strategy": "oldest_first",
+            "check_tags": True,
+        }),
+    ))
+    rule = _managed_rule(db, downloader, tags=["mteam"])
+    _bind_managed_history(db, downloader, rule, "managed")
+    _bind_managed_history(db, downloader, rule, "wrong-tag")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "manual", "name": "手动", "size": 2 * 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 1, "ratio": 1, "tags": ["mteam"]},
+            {"hash": "managed", "name": "规则", "size": 2 * 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": ["mteam"]},
+            {"hash": "wrong-tag", "name": "标签不符", "size": 2 * 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 3, "ratio": 1, "tags": ["other"]},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["managed"]
     db.close()
 
 

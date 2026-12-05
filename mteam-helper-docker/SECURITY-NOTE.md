@@ -3,20 +3,21 @@
 记录最近对 `spellyaohui/mteam-helper` Docker 镜像的加固与扫描情况。
 
 ## 时间线
+- 2026-12-05：发布 `2.0.11`。动态删种改为按种子总体积计算，并且只删除本程序按规则推送的种子。
 - 2026-12-05：发布 `2.0.10`，包含 qBittorrent 会话复用与自动删种保护，并推送 `2.0.10` 与 `latest`。
 - 2026-01-27：在 Dockerfile 固定 `wheel==0.46.2`，修复 CVE-2026-24049。
 - 2026-01-27：将 `python-multipart` 升级到 0.0.22 并强制安装，修复 CVE-2026-24486。
 - 2026-01-27：新增根级 `.dockerignore`，排除本地 venv/data 出构建上下文，重建并推送镜像。
 
 ## 当前镜像标签
-- `spellyaohui/mteam-helper:2.0.10`
+- `spellyaohui/mteam-helper:2.0.11`
 - `spellyaohui/mteam-helper:latest`
 
 > 构建并推送后请更新下方 digest。
 
 两个标签当前指向的 digest：
 ```
-sha256:52ee8c7a084d188ad2d20edb2d52042626000fc0c07d2fc4099bac35c8fb84d9
+（待 2.0.11 镜像推送后填写）
 ```
 
 ## 尚存漏洞
