@@ -35,13 +35,12 @@
 }
 
 .trigger:hover {
-  color: #1890ff;
+  color: var(--ant-color-primary);
 }
 
-/* 现代化卡片样式 */
 .modern-card {
   border: none !important;
-  transition: all 0.3s ease;
+  transition: transform 0.3s ease, box-shadow 0.3s ease;
   overflow: hidden;
 }
 
@@ -59,10 +58,9 @@
 
 .modern-card:hover {
   transform: translateY(-2px);
-  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
+  box-shadow: var(--ant-box-shadow) !important;
 }
 
-/* 统计卡片图标容器 */
 .stat-icon-wrapper {
   width: 48px;
   height: 48px;
@@ -74,7 +72,6 @@
   margin-bottom: 16px;
 }
 
-/* 表格样式优化 */
 .ant-table-wrapper .ant-table-container {
   border-radius: 8px;
 }
@@ -82,90 +79,61 @@
 .ant-table-thead > tr > th {
   background: transparent !important;
   font-weight: 600;
-  border-bottom: 1px solid rgba(0,0,0,0.06) !important;
+  border-bottom: 1px solid var(--ant-color-border-secondary) !important;
 }
 
-[data-theme='dark'] .ant-table-thead > tr > th {
-  border-bottom: 1px solid rgba(255,255,255,0.1) !important;
-}
-
-/* 滚动条样式 (更细致) */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.2);
-  border-radius: 3px;
-}
-
-[data-theme='dark'] ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.3);
-}
-
-/* 登录页面样式 */
 .login-container {
   height: 100vh;
   width: 100vw;
   display: flex;
   justify-content: center;
   align-items: center;
-  background: linear-gradient(135deg, #1e3a8a 0%, #3b82f6 50%, #60a5fa 100%);
   position: relative;
   overflow: hidden;
+  background: linear-gradient(
+    135deg,
+    var(--ant-color-bg-layout),
+    color-mix(in srgb, var(--ant-color-primary) 55%, var(--ant-color-bg-layout)) 50%,
+    var(--ant-color-bg-layout)
+  );
+}
+
+.login-bg-shape-1,
+.login-bg-shape-2 {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(100px);
+  opacity: 0.45;
 }
 
 .login-bg-shape-1 {
-  position: absolute;
   top: -100px;
   left: -100px;
   width: 500px;
   height: 500px;
-  background: #3b82f6;
-  border-radius: 50%;
-  filter: blur(100px);
-  opacity: 0.5;
+  background: var(--ant-color-primary);
   animation: float 20s infinite alternate;
 }
 
 .login-bg-shape-2 {
-  position: absolute;
   bottom: -100px;
   right: -100px;
   width: 400px;
   height: 400px;
-  background: #8b5cf6;
-  border-radius: 50%;
-  filter: blur(100px);
-  opacity: 0.5;
+  background: var(--ant-color-info);
   animation: float-reverse 15s infinite alternate;
 }
 
 .login-card {
   width: 420px;
-  background: rgba(255, 255, 255, 0.85) !important;
+  background: color-mix(in srgb, var(--ant-color-bg-elevated) 88%, transparent) !important;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.5);
-  box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.15);
+  border: 1px solid var(--ant-color-border-secondary);
+  box-shadow: var(--ant-box-shadow);
   z-index: 10;
   border-radius: 16px !important;
   padding: 24px;
-}
-
-[data-theme='dark'] .login-card {
-  background: rgba(30, 30, 30, 0.7) !important;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
 }
 
 .login-header {
@@ -176,32 +144,46 @@
 .login-logo-wrapper {
   width: 64px;
   height: 64px;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  background: linear-gradient(135deg, var(--ant-color-primary), var(--ant-color-primary-active));
   border-radius: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
   margin: 0 auto 16px;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--ant-color-primary) 35%, transparent);
 }
 
 .login-logo {
   font-size: 32px;
-  color: white;
+  color: var(--ant-color-text-light-solid);
 }
 
 .login-title {
   font-size: 24px !important;
   font-weight: 700 !important;
   margin-bottom: 8px !important;
-  background: linear-gradient(135deg, #1e3a8a, #3b82f6);
+  background: linear-gradient(135deg, var(--ant-color-primary-active), var(--ant-color-primary));
   -webkit-background-clip: text;
+  background-clip: text;
   -webkit-text-fill-color: transparent;
 }
 
-[data-theme='dark'] .login-title {
-  background: linear-gradient(135deg, #60a5fa, #93c5fd);
-  -webkit-background-clip: text;
+.login-form .ant-input,
+.login-form .ant-input-affix-wrapper {
+  background: var(--ant-color-fill-tertiary);
+  min-height: 48px;
+}
+
+.login-form .ant-btn {
+  height: 48px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.login-form .ant-btn-primary {
+  background: linear-gradient(135deg, var(--ant-color-primary), var(--ant-color-primary-active));
+  border: none;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--ant-color-primary) 40%, transparent);
 }
 
 @keyframes float {

@@ -230,6 +230,11 @@ def _torrent_dict(torrent) -> Dict[str, Any]:
         "uploaded": getattr(torrent, "uploaded", 0) or 0,
         "tags": _split_tags(getattr(torrent, "tags", "") or ""),
         "is_completed": progress_raw >= 1.0,
+        "completion_on": int(getattr(torrent, "completion_on", 0) or 0),
+        "last_activity": int(getattr(torrent, "last_activity", 0) or 0),
+        "seeding_time": int(getattr(torrent, "seeding_time", 0) or 0),
+        "upspeed": int(getattr(torrent, "upspeed", 0) or 0),
+        "dlspeed": int(getattr(torrent, "dlspeed", 0) or 0),
     }
 
 

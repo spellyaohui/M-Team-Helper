@@ -646,6 +646,18 @@ def _bind_managed_history(db, downloader, rule, info_hash):
     db.commit()
 
 
+def _echo_torrent_lookup(monkeypatch, listing):
+    """删除前复核读到的是列表里的同一份种子，旧测试仍能删到原目标。"""
+    async def lookup(_downloader, info_hash, fresh=False):
+        rows = await listing(_downloader, fresh=fresh)
+        for row in rows:
+            if (row.get("hash") or "").lower() == (info_hash or "").lower():
+                return dict(row)
+        return None
+
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", lookup)
+
+
 def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
     import json
     from models import SystemSettings
@@ -674,7 +686,8 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
 
     def still(_downloader):
         checks["n"] += 1
-        return checks["n"] == 1
+        # 每颗种子在复核前、复核后各查一次。第一颗两次都通过，第二颗开始时停用。
+        return checks["n"] <= 2
 
     async def listing(_downloader, fresh=False):
         return [
@@ -688,6 +701,7 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
     monkeypatch.setattr("services.downloader.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
     asyncio.run(check_dynamic_delete())
@@ -733,6 +747,7 @@ def test_dynamic_delete_skips_torrents_without_rule_history(monkeypatch):
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
     monkeypatch.setattr("services.downloader.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
     asyncio.run(check_dynamic_delete())
@@ -779,6 +794,7 @@ def test_dynamic_delete_frees_down_to_remaining_capacity(monkeypatch):
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
     monkeypatch.setattr("services.downloader.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
     asyncio.run(check_dynamic_delete())
@@ -823,6 +839,7 @@ def test_dynamic_delete_starts_when_usage_reaches_threshold(monkeypatch):
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
     monkeypatch.setattr("services.downloader.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
     asyncio.run(check_dynamic_delete())
@@ -865,6 +882,7 @@ def test_unregistered_delete_stops_when_downloader_disabled_mid_batch(monkeypatc
 
     monkeypatch.setattr("services.scheduler.SessionLocal", factory)
     monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
     monkeypatch.setattr("services.scheduler.check_torrents_unregistered", flags)
     monkeypatch.setattr("services.scheduler.delete_torrent", remove)
     monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
@@ -892,6 +910,225 @@ def test_placeholder_secrets_rejected():
     assert any("MTEAM_SECRET_KEY" in item for item in local)
 
 
+def test_auto_download_skips_when_disk_free_below_floor(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import auto_download_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    db.add(FilterRule(
+        account_id=account.id,
+        name="普通",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+        save_path="/mnt/small",
+    ))
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({"min_free_space_gb": 50}),
+    ))
+    db.commit()
+    pushed = []
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            return {"success": True, "data": {"data": [{"id": "99", "name": "movie", "size": 1}], "total": 1}}
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(*_args, **_kwargs):
+        pushed.append(True)
+        return "abc"
+
+    seen_paths = []
+
+    async def disk(_downloader, fresh=False, save_path=None):
+        seen_paths.append(save_path)
+        return {"free_space_gb": 3}
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    monkeypatch.setattr("services.scheduler.get_disk_space_info", disk)
+    asyncio.run(auto_download_torrents())
+    assert seen_paths == ["/mnt/small"]
+    assert pushed == []
+    assert factory().query(DownloadHistory).count() == 0
+    db.close()
+
+
+def test_dynamic_delete_skips_keep_tag(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 1,
+            "min_capacity_gb": 0,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+            "keep_tags": ["保留"],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "keep")
+    _bind_managed_history(db, downloader, rule, "plain")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "keep", "name": "keep", "size": 1024 ** 3, "progress": 100, "added_on": 1, "tags": ["保留"]},
+            {"hash": "plain", "name": "plain", "size": 1024 ** 3, "progress": 100, "added_on": 2, "tags": []},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    _echo_torrent_lookup(monkeypatch, listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["plain"]
+    db.close()
+
+
+def test_seed_goal_any_deletes_ratio_match_and_skips_keep_tag(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_seed_goal_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_ratio": 2,
+            "seed_goal_hours": 0,
+            "seed_goal_inactive_hours": 0,
+            "keep_tags": ["保留"],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "high")
+    _bind_managed_history(db, downloader, rule, "low")
+    _bind_managed_history(db, downloader, rule, "kept")
+    db.commit()
+    deleted = []
+    torrents = [
+        {"hash": "high", "name": "high", "progress": 100, "is_completed": True, "ratio": 3, "seeding_time": 0, "tags": [], "upspeed": 0, "dlspeed": 0, "last_activity": 0},
+        {"hash": "low", "name": "low", "progress": 100, "is_completed": True, "ratio": 0.2, "seeding_time": 0, "tags": [], "upspeed": 0, "dlspeed": 0, "last_activity": 0},
+        {"hash": "kept", "name": "kept", "progress": 100, "is_completed": True, "ratio": 9, "seeding_time": 0, "tags": ["保留"], "upspeed": 0, "dlspeed": 0, "last_activity": 0},
+    ]
+
+    async def listing(_downloader, fresh=False):
+        return torrents
+
+    async def lookup(_downloader, info_hash, fresh=False):
+        return next(item for item in torrents if item["hash"] == info_hash)
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", lookup)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == ["high"]
+    kept = factory().query(DownloadHistory).filter(DownloadHistory.info_hash == "high").one()
+    assert kept.status == "seed_goal_deleted"
+    db.close()
+
+
+def test_seed_goal_all_waits_until_every_condition(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_seed_goal_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "all",
+            "seed_goal_ratio": 2,
+            "seed_goal_hours": 10,
+            "seed_goal_inactive_hours": 0,
+            "keep_tags": [],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "partial")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [{
+            "hash": "partial",
+            "name": "partial",
+            "progress": 100,
+            "is_completed": True,
+            "ratio": 3,
+            "seeding_time": 3600,
+            "tags": [],
+            "upspeed": 0,
+            "dlspeed": 0,
+            "last_activity": 0,
+        }]
+
+    async def lookup(_downloader, info_hash, fresh=False):
+        rows = await listing(_downloader, fresh)
+        return rows[0]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", lookup)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == []
+    db.close()
+
+
 def test_secret_box_rejects_placeholder(monkeypatch):
     import utils.secret_box as box
 
@@ -902,3 +1139,428 @@ def test_secret_box_rejects_placeholder(monkeypatch):
             box.get_fernet()
     finally:
         box._fernet = None
+
+
+def _completed(info_hash, added_on, tags=None):
+    return {
+        "hash": info_hash,
+        "name": info_hash,
+        "size": 1024 ** 3,
+        "progress": 100,
+        "state": "uploading",
+        "added_on": added_on,
+        "ratio": 1,
+        "tags": list(tags or []),
+    }
+
+
+def _enable_capacity(db, downloader):
+    import json
+    from models import SystemSettings
+
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 1,
+            "min_capacity_gb": 0,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+            "keep_tags": ["保留"],
+        }),
+    ))
+    db.commit()
+
+
+def test_capacity_delete_rechecks_keep_tag_on_qb(monkeypatch):
+    """列表里还没有保留标签，真正删除前 qB 读到了新标签，就不能删。"""
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    _enable_capacity(db, downloader)
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
+    db.commit()
+    deleted = []
+    rows = [_completed("a", 1), _completed("b", 2)]
+
+    async def listing(_downloader, fresh=False):
+        return rows
+
+    def lookup(_downloader, info_hash, fresh=False):
+        assert fresh is True
+        assert _downloader.type == "qbittorrent"
+        row = dict(next(item for item in rows if item["hash"] == info_hash))
+        if info_hash == "a":
+            row["tags"] = ["保留"]
+        return row
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.lookup_torrent", lookup)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["b"]
+    db.close()
+
+
+def test_capacity_delete_stops_if_disabled_during_recheck(monkeypatch):
+    """异步复核期间停用下载器后，不再删除当前种子，也不再删后面的种子。"""
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    _enable_capacity(db, downloader)
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
+    db.commit()
+    deleted = []
+    rows = [_completed("a", 1), _completed("b", 2)]
+    accepts = {"ok": True}
+
+    async def listing(_downloader, fresh=False):
+        return rows
+
+    def lookup(_downloader, info_hash, fresh=False):
+        accepts["ok"] = False
+        return dict(next(item for item in rows if item["hash"] == info_hash))
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.lookup_torrent", lookup)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr(
+        "services.scheduler.downloader_still_accepts_automation",
+        lambda *_args, **_kwargs: accepts["ok"],
+    )
+    asyncio.run(check_dynamic_delete())
+    assert deleted == []
+    db.close()
+
+
+def test_unregistered_delete_rechecks_keep_tag_on_qb(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_unregistered_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({"auto_delete_unregistered": True, "keep_tags": ["保留"]}),
+    ))
+    db.commit()
+    deleted = []
+    rows = [
+        {"hash": "a", "name": "a", "tags": []},
+        {"hash": "b", "name": "b", "tags": []},
+    ]
+
+    async def listing(_downloader, fresh=False):
+        return rows
+
+    def lookup(_downloader, info_hash, fresh=False):
+        assert fresh is True
+        if info_hash == "a":
+            return {"hash": "a", "name": "a", "tags": ["保留"]}
+        return {"hash": info_hash, "name": info_hash, "tags": []}
+
+    async def flags(_downloader, hashes):
+        return {item: True for item in hashes}
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.lookup_torrent", lookup)
+    monkeypatch.setattr("services.scheduler.check_torrents_unregistered", flags)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_unregistered_torrents())
+    assert deleted == ["b"]
+    db.close()
+
+
+def _tr_client_that_fails_first_hash():
+    class Torrent:
+        def __init__(self, info_hash):
+            self.hashString = info_hash
+            self.name = info_hash
+            self.total_size = 1024 ** 3
+            self.progress = 100
+            self.status = "seeding"
+            self.downloaded_ever = 1024 ** 3
+            self.ratio = 1
+            self.seconds_seeding = 0
+
+    class Client:
+        def get_torrents(self, ids=None):
+            info_hash = (ids or ["missing"])[0]
+            if info_hash == "a":
+                raise TimeoutError("tr down")
+            return [Torrent(info_hash)]
+
+    return Client()
+
+
+def test_capacity_delete_skips_when_transmission_recheck_fails(monkeypatch):
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    _enable_capacity(db, downloader)
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "a")
+    _bind_managed_history(db, downloader, rule, "b")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [_completed("a", 1), _completed("b", 2)]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: _tr_client_that_fails_first_hash())
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["b"]
+    db.close()
+
+
+def test_unregistered_delete_skips_when_transmission_recheck_fails(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_unregistered_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({"auto_delete_unregistered": True, "keep_tags": ["保留"]}),
+    ))
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "a", "tags": []},
+            {"hash": "b", "name": "b", "tags": []},
+        ]
+
+    async def flags(_downloader, hashes):
+        return {item: True for item in hashes}
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: _tr_client_that_fails_first_hash())
+    monkeypatch.setattr("services.scheduler.check_torrents_unregistered", flags)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", lambda *_args, **_kwargs: True)
+    asyncio.run(check_unregistered_torrents())
+    assert deleted == ["b"]
+    db.close()
+
+
+def test_qb_disk_gate_does_not_reuse_default_disk(monkeypatch):
+    from services.downloader import _sync_get_qb_disk_space_info
+    from services.scheduler import disk_free_blocks_push
+
+    monkeypatch.setattr(
+        "services.downloader.get_qb_snapshot",
+        lambda *_args, **_kwargs: {"disk_info": {"free_space_gb": 500, "free_space_bytes": 1}},
+    )
+    monkeypatch.setattr("services.downloader._qb_default_save_path", lambda _downloader: r"D:\downloads")
+    downloader = SimpleNamespace(type="qbittorrent", id=1)
+    other = _sync_get_qb_disk_space_info(downloader, fresh=True, save_path="/mnt/small")
+    assert other["path_unsupported"] is True
+    assert "free_space_gb" not in other
+    same = _sync_get_qb_disk_space_info(downloader, fresh=True, save_path="D:/downloads/")
+    assert same["free_space_gb"] == 500
+    monkeypatch.setattr("services.downloader._qb_default_save_path", lambda _downloader: "")
+    unknown = _sync_get_qb_disk_space_info(downloader, fresh=True, save_path="/mnt/small")
+    assert unknown["path_unsupported"] is True
+    assert "free_space_gb" not in unknown
+    blocked = asyncio.run(disk_free_blocks_push(downloader, {"min_free_space_gb": 50}, "/mnt/small"))
+    assert blocked is True
+
+
+def test_transmission_disk_gate_queries_save_path(monkeypatch):
+    from services.downloader import _sync_get_tr_disk_space_info
+    from services.scheduler import disk_free_blocks_push
+
+    calls = []
+
+    class Client:
+        def get_session(self):
+            return SimpleNamespace(download_dir="/downloads")
+
+        def free_space(self, path):
+            calls.append(path)
+            if path == "/mnt/small":
+                return 5 * 1024 ** 3
+            if path == "/downloads":
+                return 500 * 1024 ** 3
+            return None
+
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: Client())
+    downloader = SimpleNamespace(type="transmission", id=1)
+    info = _sync_get_tr_disk_space_info(downloader, "/mnt/small")
+    assert info["free_space_gb"] == 5
+    assert info["checked_path"] == "/mnt/small"
+    blocked = asyncio.run(disk_free_blocks_push(downloader, {"min_free_space_gb": 50}, "/mnt/small"))
+    default_ok = asyncio.run(disk_free_blocks_push(downloader, {"min_free_space_gb": 50}, None))
+    failed = _sync_get_tr_disk_space_info(downloader, "/mnt/missing")
+    assert blocked is True
+    assert default_ok is False
+    assert "free_space_gb" not in failed
+    assert calls == ["/mnt/small", "/mnt/small", "/downloads", "/mnt/missing"]
+
+
+class _Stamp:
+    def __init__(self, ts):
+        self._ts = ts
+
+    def timestamp(self):
+        return self._ts
+
+
+def _tr_goal_torrent(seeded_seconds, finished_at):
+    class Torrent:
+        hashString = "goalhash"
+        name = "goal"
+        total_size = 10
+        date_added = _Stamp(finished_at - 3600)
+        ratio = 0.2
+        status = "seeding"
+        progress = 100
+        downloaded_ever = 10
+        uploaded_ever = 1
+        date_done = _Stamp(finished_at)
+        activity_date = _Stamp(finished_at)
+        seconds_seeding = seeded_seconds
+        rate_upload = 0
+        rate_download = 0
+
+    class Client:
+        def get_torrents(self, ids=None):
+            return [Torrent()]
+
+    return Client()
+
+
+def test_transmission_seed_goal_recheck_uses_real_seeding_time(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.downloader import _sync_get_tr_all_torrents, _sync_get_tr_torrent_info_with_tags
+    from services.scheduler import check_seed_goal_delete
+
+    finished_at = 1_700_000_000 - 48 * 3600
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_hours": 24,
+            "seed_goal_ratio": 0,
+            "seed_goal_inactive_hours": 0,
+            "keep_tags": [],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "goalhash")
+    db.commit()
+    deleted = []
+    client = _tr_goal_torrent(24 * 3600, finished_at)
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: client)
+    batch = _sync_get_tr_all_torrents(downloader)
+    single = _sync_get_tr_torrent_info_with_tags(downloader, "goalhash")
+    assert single["seeding_time"] == batch[0]["seeding_time"] == 24 * 3600
+    assert single["ratio"] == batch[0]["ratio"] == 0.2
+    assert single["completion_on"] == batch[0]["completion_on"] == finished_at
+    assert single["last_activity"] == batch[0]["last_activity"] == finished_at
+    assert single["upspeed"] == single["dlspeed"] == 0
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == ["goalhash"]
+    db.close()
+
+
+def test_transmission_zero_seeding_time_is_not_completion_age(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.downloader import _sync_get_tr_all_torrents, _sync_get_tr_torrent_info_with_tags
+    from services.scheduler import check_seed_goal_delete
+
+    finished_at = 1_700_000_000 - 48 * 3600
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_hours": 24,
+            "seed_goal_ratio": 0,
+            "seed_goal_inactive_hours": 0,
+            "keep_tags": [],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "goalhash")
+    db.commit()
+    deleted = []
+    client = _tr_goal_torrent(0, finished_at)
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: client)
+    batch = _sync_get_tr_all_torrents(downloader)
+    single = _sync_get_tr_torrent_info_with_tags(downloader, "goalhash")
+    assert batch[0]["seeding_time"] == single["seeding_time"] == 0
+    assert batch[0]["completion_on"] == finished_at
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == []
+    db.close()

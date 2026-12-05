@@ -10,7 +10,13 @@ import json
 from database import SessionLocal
 from models import Account, FilterRule, DownloadHistory, Downloader, SystemSettings, beijing_now
 from services.scraper import MTeamAPI, parse_torrent
-from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, delete_torrents_by_free_space, check_torrents_unregistered, normalize_torrent_status, torrent_is_completed
+from services.downloader import add_torrent, get_torrent_info, delete_torrent, get_downloading_count, get_torrent_info_with_tags, get_all_torrents_with_details, delete_torrents_by_free_space, check_torrents_unregistered, normalize_torrent_status, torrent_is_completed, get_disk_space_info
+from services.automation_policy import (
+    keep_tag_names,
+    load_auto_delete_config,
+    seed_goal_reason,
+    torrent_has_keep_tag,
+)
 from services.qb_pool import connection_identity
 from services.rule_matcher import match_torrent
 from services.schedule_control import is_task_allowed, get_schedule_control, parse_hhmm_to_minutes
@@ -78,6 +84,29 @@ def take_automation_downloader(downloader_id, original_identity=None):
         return current
     finally:
         probe.close()
+
+
+async def disk_free_blocks_push(downloader, config, save_path=None) -> bool:
+    """磁盘剩余低于下限时不推送。0 表示关闭。查不到目标路径的剩余也跳过。"""
+    floor = float((config or {}).get("min_free_space_gb") or 0)
+    if floor <= 0 or downloader is None:
+        return False
+    try:
+        info = await get_disk_space_info(downloader, fresh=True, save_path=save_path)
+    except Exception as exc:
+        logger.warning("读取磁盘剩余失败，跳过推送: %s", exc)
+        return True
+    if info and info.get("path_unsupported"):
+        logger.info("无法确认保存路径 %s 的剩余空间，跳过推送", save_path)
+        return True
+    free = None if not info else info.get("free_space_gb")
+    if free is None:
+        logger.info("保存路径 %s 的磁盘剩余未知，跳过推送", save_path or "默认目录")
+        return True
+    if float(free) < floor:
+        logger.info("磁盘剩余 %.2f GB，低于下限 %s GB，跳过推送", float(free), floor)
+        return True
+    return False
 
 
 def tag_protects_from_delete(torrent_info, rule_tags, check_tags: bool) -> bool:
@@ -206,16 +235,7 @@ async def execute_precise_delete(history_id: int, torrent_name: str, info_hash: 
             return
         
         # 获取自动删种设置，检查是否启用
-        setting = db.query(SystemSettings).filter(
-            SystemSettings.key == "auto_delete_expired"
-        ).first()
-        
-        auto_delete_config = {"enabled": True, "delete_scope": "all", "check_tags": True}
-        if setting:
-            try:
-                auto_delete_config.update(json.loads(setting.value))
-            except json.JSONDecodeError:
-                pass
+        auto_delete_config = load_auto_delete_config(db)
         
         if not auto_delete_config.get("enabled", True):
             logger.info(f"精准删种: 自动删种功能已禁用，跳过 {torrent_name}")
@@ -277,6 +297,9 @@ async def execute_precise_delete(history_id: int, torrent_name: str, info_hash: 
         if tag_protects_from_delete(latest, rule_tags, check_tags):
             logger.info(f"精准删种: 删除前标签已变化，取消删除 {torrent_name}")
             return
+        if torrent_has_keep_tag(latest, keep_tag_names(auto_delete_config)):
+            logger.info(f"精准删种: 命中保留标签，跳过 {torrent_name}")
+            return
         if not downloader_still_accepts_automation(downloader):
             logger.info(f"精准删种: 删除前下载器已停用或连接已变更，跳过 {torrent_name}")
             return
@@ -318,6 +341,7 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
             return
         original_identity = connection_identity(bound_downloader)
 
+    push_policy = load_auto_delete_config(db)
     api = MTeamAPI(account.api_key)
     queue_base = None
     favorite_pushed = 0
@@ -403,6 +427,9 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
                 continue
 
             if downloader:
+                if await disk_free_blocks_push(downloader, push_policy, rule.save_path):
+                    discard_torrent_file(torrent_path)
+                    continue
                 info_hash = await add_torrent(
                     downloader,
                     str(torrent_path),
@@ -569,6 +596,7 @@ async def auto_download_torrents():
 
     db = SessionLocal()
     try:
+        push_policy = load_auto_delete_config(db)
         # 获取所有启用的规则（收藏优先 + sort_order）
         rules = db.query(FilterRule).filter(
             FilterRule.is_enabled == True
@@ -769,6 +797,10 @@ async def auto_download_torrents():
                             continue
 
                         if downloader:
+                            if await disk_free_blocks_push(downloader, push_policy, rule.save_path):
+                                discard_torrent_file(torrent_path)
+                                pushed_count_this_run -= 1
+                                continue
                             info_hash = await add_torrent(
                                 downloader,
                                 str(torrent_path),
@@ -854,26 +886,7 @@ async def check_expired_torrents():
     
     db = SessionLocal()
     try:
-        # 获取自动删种设置
-        from models import SystemSettings
-        import json
-        
-        setting = db.query(SystemSettings).filter(
-            SystemSettings.key == "auto_delete_expired"
-        ).first()
-        
-        # 默认设置
-        auto_delete_config = {
-            "enabled": True,
-            "delete_scope": "all",  # all, normal, adult
-            "check_tags": True
-        }
-        
-        if setting:
-            try:
-                auto_delete_config.update(json.loads(setting.value))
-            except json.JSONDecodeError:
-                logger.info(f" 解析自动删种设置失败，使用默认配置")
+        auto_delete_config = load_auto_delete_config(db)
         
         # 如果禁用了自动删种，直接返回
         if not auto_delete_config.get("enabled", True):
@@ -1011,6 +1024,9 @@ async def check_expired_torrents():
                     if tag_protects_from_delete(latest, rule_tags, check_tags):
                         logger.info(f" 删除前标签已变化，取消删除: {record.torrent_name}")
                         continue
+                    if torrent_has_keep_tag(latest, keep_tag_names(auto_delete_config)):
+                        logger.info(f" 命中保留标签，跳过: {record.torrent_name}")
+                        continue
                     if not downloader_still_accepts_automation(downloader):
                         logger.info(f" 删除前下载器已停用或连接已变更，跳过: {record.torrent_name}")
                         continue
@@ -1045,31 +1061,7 @@ async def check_dynamic_delete():
     
     db = SessionLocal()
     try:
-        # 获取自动删种设置
-        from models import SystemSettings
-        import json
-        
-        setting = db.query(SystemSettings).filter(
-            SystemSettings.key == "auto_delete_expired"
-        ).first()
-        
-        # 默认设置
-        auto_delete_config = {
-            "enabled": True,
-            "delete_scope": "all",
-            "check_tags": True,
-            "downloader_id": None,
-            "enable_dynamic_delete": False,
-            "max_capacity_gb": 1000.0,
-            "min_capacity_gb": 800.0,
-            "delete_strategy": "oldest_first"
-        }
-        
-        if setting:
-            try:
-                auto_delete_config.update(json.loads(setting.value))
-            except json.JSONDecodeError:
-                logger.info(f" 解析自动删种设置失败，使用默认配置")
+        auto_delete_config = load_auto_delete_config(db)
         
         # 如果禁用了动态删种，直接返回
         if not auto_delete_config.get("enable_dynamic_delete", False):
@@ -1131,6 +1123,7 @@ async def check_dynamic_delete():
             skipped_unmanaged = 0
             delete_scope = auto_delete_config.get("delete_scope", "all")
             check_tags = auto_delete_config.get("check_tags", True)
+            keep_tags = keep_tag_names(auto_delete_config)
 
             for torrent in all_torrents:
                 history_record = db.query(DownloadHistory).filter(
@@ -1158,6 +1151,9 @@ async def check_dynamic_delete():
                     if not rule_tags.intersection(torrent_tags):
                         continue
 
+                if torrent_has_keep_tag(torrent, keep_tags):
+                    continue
+
                 filtered_torrents.append(torrent)
 
             if skipped_unmanaged:
@@ -1169,12 +1165,23 @@ async def check_dynamic_delete():
             
             # 执行删种
             delete_strategy = auto_delete_config.get("delete_strategy", "oldest_first")
+            async def confirm_not_kept(torrent):
+                latest = await get_torrent_info_with_tags(downloader, torrent["hash"], fresh=True)
+                if not latest:
+                    logger.info(f" 容量删除前没有读到种子，跳过 {torrent.get('name')}")
+                    return False
+                if torrent_has_keep_tag(latest, keep_tags):
+                    logger.info(f" 容量删除前命中保留标签，跳过 {torrent.get('name')}")
+                    return False
+                return True
+
             deleted_hashes = await delete_torrents_by_free_space(
                 downloader,
                 filtered_torrents,
                 need_to_free_gb,
                 delete_strategy,
                 allow_delete=lambda: downloader_still_accepts_automation(downloader),
+                confirm_delete=confirm_not_kept,
             )
             
             # 更新下载历史状态
@@ -1210,25 +1217,7 @@ async def check_unregistered_torrents():
     
     db = SessionLocal()
     try:
-        # 获取自动删种设置
-        from models import SystemSettings
-        import json
-        
-        setting = db.query(SystemSettings).filter(
-            SystemSettings.key == "auto_delete_expired"
-        ).first()
-        
-        # 默认设置
-        auto_delete_config = {
-            "enabled": True,
-            "auto_delete_unregistered": False
-        }
-        
-        if setting:
-            try:
-                auto_delete_config.update(json.loads(setting.value))
-            except json.JSONDecodeError:
-                logger.warning("解析自动删种设置失败，使用默认配置")
+        auto_delete_config = load_auto_delete_config(db)
         
         # 如果未启用自动删除未注册种子，直接返回
         if not auto_delete_config.get("auto_delete_unregistered", False):
@@ -1244,6 +1233,7 @@ async def check_unregistered_torrents():
             return
         
         total_deleted = 0
+        keep_tags = keep_tag_names(auto_delete_config)
         
         for downloader in downloaders:
             try:
@@ -1267,6 +1257,19 @@ async def check_unregistered_torrents():
                         is_unregistered = flags.get(torrent.get("hash"), False)
 
                         if is_unregistered:
+                            if torrent_has_keep_tag(torrent, keep_tags):
+                                logger.info(f"命中保留标签，跳过未注册种子: {torrent['name']}")
+                                continue
+                            try:
+                                latest = await get_torrent_info_with_tags(
+                                    downloader, torrent.get("hash"), fresh=True
+                                )
+                            except Exception as exc:
+                                logger.warning(f"未注册删除前复核失败，跳过 {torrent.get('name')}: {exc}")
+                                continue
+                            if not latest or torrent_has_keep_tag(latest, keep_tags):
+                                logger.info(f"未注册删除前复核未通过，跳过 {torrent.get('name')}")
+                                continue
                             if not downloader_still_accepts_automation(downloader):
                                 logger.info(f"下载器已停用或连接已变更，停止删除未注册种子: {downloader.name}")
                                 break
@@ -1404,6 +1407,77 @@ async def sync_download_status():
         db.close()
 
 
+async def check_seed_goal_delete():
+    """已完成、且由本程序规则推送的种子，做种时长、分享率或未活动达到设定后删除。"""
+    import time
+
+    last_execution_times["seed_goal_delete"] = beijing_now()
+    db = SessionLocal()
+    try:
+        config = load_auto_delete_config(db)
+        if not config.get("enable_seed_goal_delete"):
+            return
+        keep_tags = keep_tag_names(config)
+        delete_scope = config.get("delete_scope", "all")
+        downloaders = db.query(Downloader).filter(Downloader.is_active == True).all()
+        chosen = config.get("downloader_id")
+        if chosen:
+            downloaders = [item for item in downloaders if item.id == chosen]
+        deleted = 0
+        for downloader in downloaders:
+            try:
+                torrents = await get_all_torrents_with_details(downloader, fresh=True)
+            except Exception as exc:
+                logger.info(f"做种达标: 读取 {downloader.name} 失败: {exc}")
+                continue
+            for torrent in torrents:
+                if torrent_has_keep_tag(torrent, keep_tags):
+                    continue
+                if not seed_goal_reason(torrent, config, time.time()):
+                    continue
+                info_hash = torrent.get("hash")
+                if not info_hash:
+                    continue
+                history = db.query(DownloadHistory).filter(
+                    DownloadHistory.info_hash == info_hash,
+                    DownloadHistory.downloader_id == downloader.id,
+                ).first()
+                if not history or not history.rule_id:
+                    continue
+                rule = db.query(FilterRule).filter(FilterRule.id == history.rule_id).first()
+                if not rule:
+                    continue
+                if delete_scope == "normal" and rule.mode == "adult":
+                    continue
+                if delete_scope == "adult" and rule.mode == "normal":
+                    continue
+                try:
+                    latest = await get_torrent_info_with_tags(downloader, info_hash, fresh=True)
+                except Exception as exc:
+                    logger.info(f"做种达标: 删除前复核失败，跳过 {torrent.get('name')}: {exc}")
+                    continue
+                if not latest or torrent_has_keep_tag(latest, keep_tags):
+                    continue
+                reason = seed_goal_reason(latest, config, time.time())
+                if not reason:
+                    continue
+                if not downloader_still_accepts_automation(downloader):
+                    logger.info(f"做种达标: 下载器已停用或连接已变更，停止 {downloader.name}")
+                    break
+                success = await delete_torrent(downloader, info_hash, delete_files=True)
+                if success:
+                    history.status = "seed_goal_deleted"
+                    deleted += 1
+                    logger.info(f"做种达标: 已删除 {torrent.get('name')}（{reason}）")
+        if deleted:
+            db.commit()
+            logger.info(f"做种达标删除完成，共 {deleted} 个")
+    except Exception as exc:
+        logger.info(f"做种达标删除任务失败: {exc}")
+    finally:
+        db.close()
+
+
 def start_scheduler():
     """启动定时任务"""
     intervals = get_refresh_intervals()
@@ -1440,6 +1514,15 @@ def start_scheduler():
         check_dynamic_delete,
         IntervalTrigger(seconds=1800),  # 30分钟
         id="dynamic_delete",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+    # 做种达标删除（每30分钟）
+    scheduler.add_job(
+        check_seed_goal_delete,
+        IntervalTrigger(seconds=1800),
+        id="seed_goal_delete",
         replace_existing=True,
         max_instances=1,
     )

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { App, Form, Input, Button, Card, Typography, theme, ConfigProvider } from 'antd';
+import { App, Form, Input, Button, Card, Typography, theme } from 'antd';
 import { UserOutlined, LockOutlined, RocketOutlined } from '@ant-design/icons';
 import { authApi } from '../api';
 import { describeRequestError } from '../utils/requestError';
@@ -68,88 +68,57 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
           </Text>
         </div>
         
-        <ConfigProvider
-          theme={{
-            components: {
-              Input: {
-                controlHeight: 48,
-                borderRadius: 12,
-                colorBgContainer: 'rgba(255,255,255,0.6)',
-              },
-              Button: {
-                controlHeight: 48,
-                borderRadius: 12,
-                fontSize: 16,
-                fontWeight: 600,
-              }
-            }
-          }}
+        <Form
+          form={form}
+          onFinish={handleSubmit}
+          size="large"
+          className="login-form"
+          layout="vertical"
         >
-          <Form 
-            form={form} 
-            onFinish={handleSubmit} 
-            size="large" 
-            className="login-form"
-            layout="vertical"
+          <Form.Item
+            name="username"
+            rules={[{ required: true, message: '请输入用户名' }]}
           >
-            <Form.Item 
-              name="username" 
-              rules={[{ required: true, message: '请输入用户名' }]}
-            >
-              <Input 
-                prefix={<UserOutlined style={{ color: token.colorTextSecondary }} />} 
-                placeholder="用户名" 
-                variant="borderless"
-                style={{ background: 'rgba(0,0,0,0.04)' }}
-              />
-            </Form.Item>
-            
-            <Form.Item 
-              name="password" 
-              rules={[
-                { required: true, message: '请输入密码' },
-                ...(isRegister ? [{ min: 8, message: '密码至少 8 位' }] : []),
-              ]}
-              style={{ marginBottom: isRegister && needInit ? 16 : 32 }}
-            >
-              <Input.Password 
-                prefix={<LockOutlined style={{ color: token.colorTextSecondary }} />} 
-                placeholder="密码" 
-                variant="borderless"
-                style={{ background: 'rgba(0,0,0,0.04)' }}
-              />
-            </Form.Item>
+            <Input
+              prefix={<UserOutlined style={{ color: token.colorTextSecondary }} />}
+              placeholder="用户名"
+              variant="borderless"
+            />
+          </Form.Item>
 
-            {isRegister && needInit && (
-              <Form.Item
-                name="init_token"
-                style={{ marginBottom: 32 }}
-              >
-                <Input.Password
-                  placeholder="安装令牌（若已配置）"
-                  variant="borderless"
-                  style={{ background: 'rgba(0,0,0,0.04)' }}
-                />
-              </Form.Item>
-            )}
-            
-            <Form.Item>
-              <Button 
-                type="primary" 
-                htmlType="submit" 
-                loading={loading} 
-                block 
-                style={{ 
-                  background: 'linear-gradient(135deg, #3b82f6, #2563eb)',
-                  border: 'none',
-                  boxShadow: '0 4px 14px 0 rgba(59, 130, 246, 0.39)'
-                }}
-              >
-                {isRegister ? '初始化并创建管理员' : '登录'}
-              </Button>
+          <Form.Item
+            name="password"
+            rules={[
+              { required: true, message: '请输入密码' },
+              ...(isRegister ? [{ min: 8, message: '密码至少 8 位' }] : []),
+            ]}
+            style={{ marginBottom: isRegister && needInit ? 16 : 32 }}
+          >
+            <Input.Password
+              prefix={<LockOutlined style={{ color: token.colorTextSecondary }} />}
+              placeholder="密码"
+              variant="borderless"
+            />
+          </Form.Item>
+
+          {isRegister && needInit && (
+            <Form.Item
+              name="init_token"
+              style={{ marginBottom: 32 }}
+            >
+              <Input.Password
+                placeholder="安装令牌（若已配置）"
+                variant="borderless"
+              />
             </Form.Item>
-          </Form>
-        </ConfigProvider>
+          )}
+
+          <Form.Item>
+            <Button type="primary" htmlType="submit" loading={loading} block>
+              {isRegister ? '初始化并创建管理员' : '登录'}
+            </Button>
+          </Form.Item>
+        </Form>
         
         {needInit && (
           <div style={{ textAlign: 'center', marginTop: 16 }}>

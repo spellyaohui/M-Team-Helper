@@ -55,6 +55,13 @@ interface AutoDeleteSettings {
   delete_strategy: 'oldest_first' | 'largest_first' | 'lowest_ratio';
   // 自动删除被站点删除的种子
   auto_delete_unregistered: boolean;
+  keep_tags: string[];
+  min_free_space_gb: number;
+  enable_seed_goal_delete: boolean;
+  seed_goal_match: 'any' | 'all';
+  seed_goal_hours: number;
+  seed_goal_ratio: number;
+  seed_goal_inactive_hours: number;
 }
 
 interface SchedulerJob {
@@ -424,8 +431,17 @@ const SettingsPage: React.FC = () => {
   const fetchAutoDeleteSettings = async () => {
     try {
       const response = await settingsApi.getAutoDelete();
-      const settings = response.data.value;
-      autoDeleteForm.setFieldsValue(settings);
+      const settings = response.data.value || {};
+      autoDeleteForm.setFieldsValue({
+        keep_tags: ['保留'],
+        min_free_space_gb: 0,
+        enable_seed_goal_delete: false,
+        seed_goal_match: 'any',
+        seed_goal_hours: 0,
+        seed_goal_ratio: 0,
+        seed_goal_inactive_hours: 0,
+        ...settings,
+      });
     } catch (error: any) {
       console.error('获取自动删种设置失败:', error);
       message.error(describeRequestError(error, '获取自动删种设置失败'));
@@ -905,6 +921,13 @@ const SettingsPage: React.FC = () => {
             min_capacity_gb: 800,
             delete_strategy: 'oldest_first',
             auto_delete_unregistered: false,
+            keep_tags: ['保留'],
+            min_free_space_gb: 0,
+            enable_seed_goal_delete: false,
+            seed_goal_match: 'any',
+            seed_goal_hours: 0,
+            seed_goal_ratio: 0,
+            seed_goal_inactive_hours: 0,
           }}
         >
           {/* 基础设置 */}
@@ -1155,6 +1178,74 @@ const SettingsPage: React.FC = () => {
                   实际删除量看当时的占用，不是这两个数的差
                 </Text>
               </Card>
+            </Col>
+          </Row>
+
+          <Divider style={{ margin: '32px 0 24px 0' }}>推送前检查磁盘剩余</Divider>
+          <Alert
+            title="磁盘剩余和种子占用不是一回事"
+            description="这里看下载器报告的磁盘空闲。低于下限就跳过这次推送，不写下载记录，下次还能再试。填 0 表示不检查。上面的容量阈值仍按种子占用计算。"
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+          />
+          <Row gutter={[24, 16]}>
+            <Col xs={24} md={8}>
+              <Form.Item
+                label="磁盘剩余下限 (GB)"
+                name="min_free_space_gb"
+                tooltip="0 表示不拦推送"
+              >
+                <InputNumber min={0} max={1000000} step={10} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={16}>
+              <Form.Item
+                label="保留标签"
+                name="keep_tags"
+                tooltip="带这些标签的种子，促销到期、容量删除、未注册删除和做种达标删除都不会动"
+              >
+                <Select mode="tags" placeholder="输入后回车，默认「保留」" tokenSeparators={[',']} />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Divider style={{ margin: '32px 0 24px 0' }}>做种达标删除</Divider>
+          <Alert
+            title="只删已经完成、并且是本程序按规则推送的种子"
+            description="可以按做种时长、分享率、未活动时长组合。没填的条件不参与；三个都是 0 时即使打开开关也不会删。选「全部满足」时，填过的条件都要达到。M-Team 没有 H&R，这里不做 H&R 判断。每 30 分钟检查一次，删除时连同文件一起删。"
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+          />
+          <Row gutter={[24, 16]}>
+            <Col xs={24} sm={12} md={6}>
+              <Form.Item label="启用" name="enable_seed_goal_delete" valuePropName="checked">
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={6}>
+              <Form.Item label="条件关系" name="seed_goal_match">
+                <Select>
+                  <Option value="any">满足任一</Option>
+                  <Option value="all">全部满足</Option>
+                </Select>
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={4}>
+              <Form.Item label="做种时长 (小时)" name="seed_goal_hours">
+                <InputNumber min={0} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={4}>
+              <Form.Item label="分享率" name="seed_goal_ratio">
+                <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={4}>
+              <Form.Item label="未活动 (小时)" name="seed_goal_inactive_hours" tooltip="上传和下载速度都为 0，且最后活动时间已超过这个小时数">
+                <InputNumber min={0} step={1} style={{ width: '100%' }} />
+              </Form.Item>
             </Col>
           </Row>
 

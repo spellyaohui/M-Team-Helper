@@ -10,7 +10,7 @@ import {
   CheckCircleOutlined,
 } from '@ant-design/icons';
 import { dashboardApi } from '../api';
-import { DownloadTrendChart } from '../components/DownloadTrendChart';
+import { DashboardCharts, type ChartStats } from '../components/DashboardCharts';
 import { formatBytes } from '../utils/formatBytes';
 import dayjs from 'dayjs';
 
@@ -68,6 +68,7 @@ interface DashboardData {
   downloader_stats: DownloaderStats[];
   recent_activities: RecentActivity[];
   download_trends: Record<string, number>;
+  chart_stats: ChartStats;
 }
 
 // 格式化速度
@@ -109,7 +110,7 @@ const StatCard = ({ title, value, suffix, icon, color, loading }: any) => {
         <div 
           className="stat-icon-wrapper"
           style={{ 
-            background: `${color}15`, // 15 is approx 8% opacity in hex
+            background: `color-mix(in srgb, ${color} 12%, transparent)`,
             color: color,
             marginBottom: 0
           }}
@@ -223,45 +224,6 @@ export default function DashboardPage() {
 
   if (!data) return null;
 
-  const trendData = Object.entries(data.download_trends)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, count]) => ({
-      date: dayjs(date).format('MM-DD'),
-      downloads: count
-    }));
-
-  const trendConfig = {
-    data: trendData,
-    xField: 'date',
-    yField: 'downloads',
-    smooth: true,
-    color: token.colorPrimary,
-    point: {
-      size: 4,
-      shape: 'circle',
-      style: {
-        fill: '#fff',
-        stroke: token.colorPrimary,
-        lineWidth: 2,
-      },
-    },
-    tooltip: {
-      showMarkers: true,
-      items: [
-        {
-          channel: 'y',
-          name: '下载数量',
-          valueFormatter: (value: number) => `${value} 个`,
-        },
-      ],
-    },
-    areaStyle: () => {
-      return {
-        fill: `l(270) 0:${token.colorBgContainer}00 0.5:${token.colorPrimary}20 1:${token.colorPrimary}40`,
-      };
-    },
-  };
-
   const accountColumns = [
     {
       title: '用户名',
@@ -351,7 +313,7 @@ export default function DashboardPage() {
             value={data.system_stats.total_downloaders}
             suffix={<span style={{ color: token.colorSuccess }}>{data.system_stats.active_downloaders} 个在线</span>}
             icon={<CloudDownloadOutlined />}
-            color="#722ed1"
+            color={token.colorInfo}
           />
         </Col>
         <Col xs={24} sm={12} lg={6}>
@@ -365,21 +327,11 @@ export default function DashboardPage() {
         </Col>
       </Row>
 
+      <DashboardCharts stats={data.chart_stats} />
+
       <Row gutter={[24, 24]}>
         {/* 左侧主要内容 */}
         <Col xs={24} lg={16}>
-          {/* 下载趋势 */}
-          <Card
-            title={<span style={{ color: token.colorTextHeading }}>下载趋势 (近7天)</span>}
-            className="modern-card"
-            variant="borderless"
-            style={{ marginBottom: 24, background: token.colorBgContainer }}
-          >
-            <div style={{ height: 300 }}>
-              <DownloadTrendChart {...trendConfig} />
-            </div>
-          </Card>
-
           {/* 账号列表 */}
           <Card
             title={<span style={{ color: token.colorTextHeading }}>账号状态</span>}
@@ -430,8 +382,8 @@ export default function DashboardPage() {
                         size="small"
                         shape="square"
                         style={{
-                          backgroundColor: downloader.type === 'qbittorrent' ? '#2f6eb5' : '#1e6823',
-                          color: '#fff'
+                          backgroundColor: downloader.type === 'qbittorrent' ? token.colorPrimary : token.colorSuccess,
+                          color: token.colorTextLightSolid
                         }}
                       >
                         {downloader.type === 'qbittorrent' ? 'qB' : 'TR'}

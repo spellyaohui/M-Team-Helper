@@ -34,6 +34,16 @@ class AutoDeleteSettings(BaseModel):
     delete_strategy: str = "oldest_first"  # 删除策略：oldest_first(最旧优先), largest_first(最大优先), lowest_ratio(最低分享率优先)
     # 新增：自动删除被站点删除的种子
     auto_delete_unregistered: bool = False  # 是否自动删除被站点删除的种子（Tracker 返回 unregistered）
+    # 带这些标签的种子，所有自动删除都跳过
+    keep_tags: list = ["保留"]
+    # 推送前检查磁盘剩余。0 表示不检查。这是磁盘空闲，不是种子占用
+    min_free_space_gb: float = 0
+    # 做种达标后删除。未填写的条件不参与；没有任何条件时不删
+    enable_seed_goal_delete: bool = False
+    seed_goal_match: str = "any"  # any 满足任一，all 全部满足
+    seed_goal_hours: float = 0
+    seed_goal_ratio: float = 0
+    seed_goal_inactive_hours: float = 0
 
 class RefreshIntervalSettings(BaseModel):
     """刷新间隔设置"""
@@ -73,9 +83,12 @@ async def get_auto_delete_settings(db: Session = Depends(get_db)):
     
     try:
         value = json.loads(setting.value)
+        merged = AutoDeleteSettings().dict()
+        if isinstance(value, dict):
+            merged.update(value)
         return {
             "key": setting.key,
-            "value": value,
+            "value": merged,
             "description": setting.description
         }
     except json.JSONDecodeError:
@@ -108,6 +121,22 @@ async def update_auto_delete_settings(
             detail="删除策略必须是 'oldest_first'(最旧优先)、'largest_first'(最大优先) 或 'lowest_ratio'(最低分享率优先) 之一"
         )
     
+    if settings.seed_goal_match not in ("any", "all"):
+        raise HTTPException(status_code=400, detail="做种达标必须是满足任一或全部满足")
+    if settings.min_free_space_gb < 0:
+        raise HTTPException(status_code=400, detail="磁盘剩余下限不能小于 0")
+    if min(settings.seed_goal_hours, settings.seed_goal_ratio, settings.seed_goal_inactive_hours) < 0:
+        raise HTTPException(status_code=400, detail="做种时长、分享率和未活动时长不能小于 0")
+    if settings.enable_seed_goal_delete and not any((
+        settings.seed_goal_hours > 0,
+        settings.seed_goal_ratio > 0,
+        settings.seed_goal_inactive_hours > 0,
+    )):
+        raise HTTPException(status_code=400, detail="开启做种达标删种时，至少填写做种时长、分享率或未活动时长")
+    if isinstance(settings.keep_tags, str):
+        settings.keep_tags = [part.strip() for part in settings.keep_tags.split(",") if part.strip()]
+    settings.keep_tags = [str(item).strip() for item in (settings.keep_tags or []) if str(item).strip()]
+
     # 验证动态删种设置
     if settings.enable_dynamic_delete:
         if settings.downloader_id is None:

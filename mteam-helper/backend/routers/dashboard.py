@@ -8,6 +8,7 @@ import asyncio
 
 from database import get_db
 from models import Account, DownloadHistory, FilterRule, Downloader, beijing_now
+from services.dashboard_charts import build_chart_stats
 from services.downloader import build_live_downloader_stats
 from utils.cache import cached, cache_key_with_params
 from utils.logger import api_logger as logger
@@ -53,6 +54,23 @@ class SystemStats(BaseModel):
     total_downloads: int
     recent_downloads: int  # 最近24小时
 
+class ChartPoint(BaseModel):
+    """图表上的一个点。label 是横轴或分类，series 是拆开的维度。"""
+    label: str
+    series: str
+    count: int
+    size_gb: float
+
+
+class ChartStats(BaseModel):
+    """多维统计：时间、结果、账号、促销、来源，以及站点上传下载。"""
+    daily: List[ChartPoint]
+    by_account: List[ChartPoint]
+    by_discount: List[ChartPoint]
+    by_source: List[ChartPoint]
+    account_traffic: List[ChartPoint]
+
+
 class RecentActivity(BaseModel):
     """最近活动"""
     id: int
@@ -69,6 +87,7 @@ class DashboardData(BaseModel):
     downloader_stats: List[DownloaderStats]
     recent_activities: List[RecentActivity]
     download_trends: Dict[str, int]  # 按日期统计的下载趋势
+    chart_stats: ChartStats
 
 @router.get("/", response_model=DashboardData)
 @cached(ttl=60)  # 缓存 60 秒
@@ -177,13 +196,25 @@ async def get_dashboard_data(db: Session = Depends(get_db)):
     for day, count in trend_rows:
         if day in download_trends:
             download_trends[day] = count
+
+    history_rows = db.query(
+        DownloadHistory.created_at,
+        DownloadHistory.status,
+        DownloadHistory.torrent_size,
+        DownloadHistory.account_id,
+        DownloadHistory.discount_type,
+        DownloadHistory.rule_id,
+        DownloadHistory.is_favorited,
+    ).all()
+    chart_stats = ChartStats(**build_chart_stats(history_rows, accounts, beijing_now()))
     
     return DashboardData(
         system_stats=system_stats,
         account_stats=account_stats,
         downloader_stats=downloader_stats,
         recent_activities=recent_activities,
-        download_trends=download_trends
+        download_trends=download_trends,
+        chart_stats=chart_stats,
     )
 
 @router.get("/accounts/{account_id}/stats")

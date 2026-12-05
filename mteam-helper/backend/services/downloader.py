@@ -589,24 +589,55 @@ async def get_seeding_count(downloader) -> int:
         return 0
 
 
+def _tr_optional(torrent, name, default=0):
+    """读 Transmission 字段。属性不存在或字段缺失时用默认值，不拿别的时间顶替。"""
+    try:
+        value = getattr(torrent, name)
+    except Exception:
+        return default
+    return default if value is None else value
+
+
+def _tr_timestamp(value) -> int:
+    if not value:
+        return 0
+    try:
+        return int(value.timestamp())
+    except Exception:
+        return 0
+
+
+def _tr_torrent_dict(torrent) -> Dict[str, Any]:
+    """批量列表和单种子复核使用同一套字段。"""
+    progress = torrent.progress
+    completed = progress >= 100
+    return {
+        "hash": torrent.hashString,
+        "name": torrent.name,
+        "size": torrent.total_size,
+        "added_on": _tr_timestamp(_tr_optional(torrent, "date_added", None)),
+        "ratio": _tr_optional(torrent, "ratio", 0),
+        "state": torrent.status,
+        "progress": progress,
+        "downloaded": torrent.downloaded_ever,
+        "uploaded": _tr_optional(torrent, "uploaded_ever", 0),
+        "tags": [],
+        "is_completed": completed,
+        "completion_on": _tr_timestamp(_tr_optional(torrent, "date_done", None)),
+        "last_activity": _tr_timestamp(_tr_optional(torrent, "activity_date", None)),
+        "seeding_time": int(_tr_optional(torrent, "seconds_seeding", 0) or 0),
+        "upspeed": int(_tr_optional(torrent, "rate_upload", 0) or 0),
+        "dlspeed": int(_tr_optional(torrent, "rate_download", 0) or 0),
+    }
+
+
 def _sync_get_tr_torrent_info_with_tags(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
-    """同步获取 Transmission 种子信息（包含标签）"""
+    """同步获取 Transmission 种子信息。字段与批量查询一致。"""
     client = _get_tr_client(downloader)
     torrents = client.get_torrents(ids=[info_hash])
-    
-    if torrents:
-        t = torrents[0]
-        return {
-            "hash": t.hashString,
-            "name": t.name,
-            "progress": t.progress,
-            "state": t.status,
-            "size": t.total_size,
-            "downloaded": t.downloaded_ever,
-            "is_completed": t.progress >= 100,
-            "tags": []  # Transmission 不支持标签
-        }
-    return None
+    if not torrents:
+        return None
+    return _tr_torrent_dict(torrents[0])
 
 
 def _sync_get_qb_torrent_info_with_tags(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:
@@ -631,38 +662,78 @@ async def get_torrent_info_with_tags(downloader, info_hash: str, fresh: bool = F
     return None
 
 
-def _sync_get_tr_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
-    """同步获取 Transmission 磁盘空间信息"""
+def _normalize_save_path(path) -> str:
+    text = str(path or "").strip().replace("\\", "/")
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return text
+
+
+def _same_save_path(left, right) -> bool:
+    a = _normalize_save_path(left)
+    b = _normalize_save_path(right)
+    return bool(a) and a == b
+
+
+def _qb_default_save_path(downloader) -> str:
+    try:
+        return qb_call(downloader, lambda client: client.app_default_save_path() or "") or ""
+    except Exception as exc:
+        logger.info(f"[Downloader] 读取 qBittorrent 默认保存路径失败: {exc}")
+        return ""
+
+
+def _apply_free_bytes(disk_info: Dict[str, Any], free_bytes) -> None:
+    if free_bytes is None:
+        return
+    disk_info["free_space_bytes"] = int(free_bytes)
+    disk_info["free_space_gb"] = round(int(free_bytes) / (1024 ** 3), 2)
+
+
+def _sync_get_tr_disk_space_info(downloader, save_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """查询实际保存路径的剩余空间。指定了路径就不再改用默认目录。"""
     client = _get_tr_client(downloader)
     session = client.get_session()
-    
-    disk_info = {}
-    if hasattr(session, 'download_dir'):
-        disk_info["download_dir"] = session.download_dir
-    
+    download_dir = getattr(session, "download_dir", None)
+    target = (save_path or "").strip() or download_dir
+    disk_info = {"download_dir": download_dir, "checked_path": target}
+    if not target:
+        return disk_info
+    try:
+        free_bytes = client.free_space(target)
+    except Exception as exc:
+        logger.info(f"[Downloader] Transmission 剩余空间读取失败 {target}: {exc}")
+        free_bytes = None
+    _apply_free_bytes(disk_info, free_bytes)
     return disk_info
 
 
-def _sync_get_qb_disk_space_info(downloader, fresh: bool = False) -> Optional[Dict[str, Any]]:
-    disk_info = get_qb_snapshot(downloader, force=fresh).get("disk_info") or {}
-    return dict(disk_info) if disk_info else None
+def _sync_get_qb_disk_space_info(downloader, fresh: bool = False, save_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """qB 快照里的剩余空间只属于默认保存路径。其他路径无法查询时不借用这个数。"""
+    disk_info = dict(get_qb_snapshot(downloader, force=fresh).get("disk_info") or {})
+    target = (save_path or "").strip()
+    if not target:
+        return disk_info or None
+    default_path = _qb_default_save_path(downloader)
+    disk_info["checked_path"] = target
+    disk_info["default_save_path"] = default_path
+    if default_path and _same_save_path(target, default_path):
+        return disk_info
+    disk_info.pop("free_space_gb", None)
+    disk_info.pop("free_space_bytes", None)
+    disk_info.pop("total_space_gb", None)
+    disk_info["path_unsupported"] = True
+    return disk_info
 
 
-async def get_disk_space_info(downloader, fresh: bool = False) -> Optional[Dict[str, Any]]:
-    """获取磁盘空间信息
-    
-    Args:
-        downloader: 下载器配置对象
-    
-    Returns:
-        磁盘空间信息字典，包含 free_space_gb（剩余空间）和 total_space_gb（总容量）
-    """
+async def get_disk_space_info(downloader, fresh: bool = False, save_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """获取磁盘空间信息。save_path 有值时只代表这个保存路径，不代表默认目录。"""
     try:
         if downloader.type == "qbittorrent":
-            return await asyncio.to_thread(_sync_get_qb_disk_space_info, downloader, fresh)
+            return await asyncio.to_thread(_sync_get_qb_disk_space_info, downloader, fresh, save_path)
 
         elif downloader.type == "transmission":
-            return await asyncio.to_thread(_sync_get_tr_disk_space_info, downloader)
+            return await asyncio.to_thread(_sync_get_tr_disk_space_info, downloader, save_path)
         
         return None
     
@@ -681,22 +752,7 @@ def _sync_get_tr_all_torrents(downloader) -> List[Dict[str, Any]]:
     client = _get_tr_client(downloader)
     torrents = client.get_torrents()
     
-    result = []
-    for t in torrents:
-        result.append({
-            "hash": t.hashString,
-            "name": t.name,
-            "size": t.total_size,
-            "added_on": t.date_added.timestamp() if t.date_added else 0,
-            "ratio": t.ratio,
-            "state": t.status,
-            "progress": t.progress,
-            "downloaded": t.downloaded_ever,
-            "uploaded": t.uploaded_ever,
-            "tags": [],  # Transmission 不支持标签
-            "is_completed": t.progress >= 100,
-        })
-    return result
+    return [_tr_torrent_dict(t) for t in torrents]
 
 
 async def get_all_torrents_with_details(downloader, fresh: bool = False) -> List[Dict[str, Any]]:
@@ -736,6 +792,7 @@ async def delete_torrents_by_free_space(
     need_to_free_gb: float,
     strategy: str = "oldest_first",
     allow_delete=None,
+    confirm_delete=None,
 ) -> List[str]:
     """根据需要释放的空间删除种子
     
@@ -819,6 +876,17 @@ async def delete_torrents_by_free_space(
             if allow_delete is not None and not allow_delete():
                 logger.info("[DynamicDelete] 下载器已停用或连接已变更，停止后续删除")
                 break
+            if confirm_delete is not None:
+                try:
+                    allowed = await confirm_delete(torrent)
+                except Exception as exc:
+                    logger.info(f"[DynamicDelete] 删除前复核失败，跳过 {torrent.get('name')}: {exc}")
+                    continue
+                if not allowed:
+                    continue
+                if allow_delete is not None and not allow_delete():
+                    logger.info("[DynamicDelete] 下载器已停用或连接已变更，停止后续删除")
+                    break
             
             torrent_size_gb = torrent["size"] / (1024 ** 3)
             logger.info(f"[DynamicDelete] 正在删除: {torrent['name']} ({torrent_size_gb:.2f} GB)")
