@@ -16,9 +16,8 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
-# 日志目录
-LOG_DIR = Path(__file__).parent.parent.parent / "data" / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+# 日志目录与 MTEAM_DATA_DIR / DATA_DIR 保持一致
+from config import LOG_DIR  # noqa: E402
 
 # 日志格式
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"

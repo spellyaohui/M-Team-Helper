@@ -34,6 +34,9 @@ docker run -d \
   -p 8001:8001 \
   -v $(pwd)/data:/app/data \
   -e TZ=Asia/Shanghai \
+  -e HOST=0.0.0.0 \
+  -e MTEAM_INIT_TOKEN=请替换为足够长的随机串 \
+  -e MTEAM_SECRET_KEY=请替换为足够长的随机串 \
   spellyaohui/mteam-helper:latest
 ```
 
@@ -84,13 +87,18 @@ docker start mteam-helper
 | 变量名 | 默认值 | 说明 |
 |--------|--------|------|
 | TZ | Asia/Shanghai | 时区 |
-| DEBUG | False | 调试模式 |
+| DEBUG | False | 调试模式；为 False 时不提供 `/docs` |
+| HOST | 0.0.0.0（镜像入口） | 容器内监听地址；本地 `python main.py` 默认为 `127.0.0.1` |
+| MTEAM_INIT_TOKEN | （必填） | 空库首用户注册令牌。`HOST=0.0.0.0` 时必须设置，不能只靠本机 IP；初始化后注册永久关闭 |
+| MTEAM_SECRET_KEY | （必填） | 敏感字段加密密钥。不设则从 `/app/data/.secret_key` 派生（与库同目录），丢失后无法解密 |
 | MTEAM_BASE_URL | https://api.m-team.cc | M-Team API 地址 |
+
+首次部署必须设置 `MTEAM_INIT_TOKEN` 与 `MTEAM_SECRET_KEY`。`HOST=0.0.0.0` 时空库注册不再接受「仅本机」绕过。
 
 ## 访问地址
 
 - Web 界面：`http://IP:8001`
-- API 文档：`http://IP:8001/docs`
+- API 文档：仅当 `DEBUG=True` 时提供 `http://IP:8001/docs`
 
 ## 常用命令
 

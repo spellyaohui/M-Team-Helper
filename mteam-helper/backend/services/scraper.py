@@ -2,15 +2,46 @@ import httpx
 from typing import Optional, Dict, Any, List
 from config import settings
 from utils.logger import mteam_logger as logger
+from utils.mteam_http import get_mteam_http_client
+from utils.secret_box import decrypt_secret
+from utils.url_safety import is_allowed_download_url
+
+_MAX_DOWNLOAD_HOPS = 5
+
+
+async def _download_following_allowed_hops(
+    client: httpx.AsyncClient,
+    url: str,
+    base_url: str,
+    timeout: float = 30.0,
+):
+    """逐步跟随重定向；每一跳发出前校验 http(s) + M-Team 白名单。"""
+    current = url
+    for _ in range(_MAX_DOWNLOAD_HOPS):
+        if not is_allowed_download_url(current, base_url):
+            logger.warning("拒绝下载种子：URL 不在允许的 M-Team 主机")
+            return None
+        response = await client.get(current, timeout=timeout, follow_redirects=False)
+        if 300 <= response.status_code < 400:
+            location = response.headers.get("Location")
+            if not location:
+                logger.warning("拒绝下载种子：重定向缺少 Location")
+                return None
+            current = str(response.url.join(location))
+            continue
+        return response
+    logger.warning("拒绝下载种子：重定向次数过多")
+    return None
+
 
 class MTeamAPI:
     """M-Team API 客户端，使用 API Token 认证"""
     
     def __init__(self, api_key: str):
-        self.api_key = api_key
+        self.api_key = decrypt_secret(api_key) or ""
         self.base_url = f"{settings.MTEAM_BASE_URL}/api"
         self.headers = {
-            "x-api-key": api_key,
+            "x-api-key": self.api_key,
             "Accept": "application/json",
             "Content-Type": "application/json"
         }
@@ -29,55 +60,51 @@ class MTeamAPI:
         logger.debug(f"请求开始: {endpoint}")
         
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:  # 减少超时到 20 秒
-                if use_form:
-                    headers = {**self.headers, "Content-Type": "application/x-www-form-urlencoded"}
-                    response = await client.post(
-                        f"{self.base_url}/{endpoint}",
-                        headers=headers,
-                        data=data
-                    )
-                else:
-                    # M-Team API 要求用 data 传 JSON 字符串
-                    headers = {**self.headers}
-                    headers.pop("Content-Type", None)  # 让 httpx 自动处理
-                    response = await client.post(
-                        f"{self.base_url}/{endpoint}",
-                        headers=headers,
-                        content=json.dumps(data)
-                    )
-                
-                # 检查 HTTP 状态码
-                if response.status_code != 200:
-                    return {"success": False, "error": f"HTTP错误: {response.status_code}"}
-                
-                # 检查响应内容是否为空
-                if not response.content:
-                    return {"success": False, "error": "API返回空响应"}
-                
-                # 尝试解析 JSON
-                try:
-                    result = response.json()
-                except json.JSONDecodeError:
-                    # 返回原始响应内容的前200字符用于调试
-                    content_preview = response.text[:200] if response.text else "(空)"
-                    return {"success": False, "error": f"API返回非JSON响应: {content_preview}"}
-                
-                if result.get("code") == "0":
-                    elapsed = time.time() - start_time
-                    logger.debug(f"请求成功: {endpoint}, 耗时: {elapsed:.2f}s")
-                    return {"success": True, "data": result.get("data")}
-                else:
-                    elapsed = time.time() - start_time
-                    logger.warning(f"请求失败: {endpoint}, 耗时: {elapsed:.2f}s, 错误: {result.get('message')}")
-                    return {"success": False, "error": result.get("message", "API请求失败")}
+            client = get_mteam_http_client()
+            if use_form:
+                headers = {**self.headers, "Content-Type": "application/x-www-form-urlencoded"}
+                response = await client.post(
+                    f"{self.base_url}/{endpoint}",
+                    headers=headers,
+                    data=data,
+                )
+            else:
+                headers = {**self.headers}
+                headers.pop("Content-Type", None)
+                response = await client.post(
+                    f"{self.base_url}/{endpoint}",
+                    headers=headers,
+                    content=json.dumps(data),
+                )
+
+            if response.status_code != 200:
+                return {"success": False, "error": f"HTTP错误: {response.status_code}"}
+
+            if not response.content:
+                return {"success": False, "error": "API返回空响应"}
+
+            try:
+                result = response.json()
+            except json.JSONDecodeError:
+                content_preview = response.text[:200] if response.text else "(空)"
+                return {"success": False, "error": f"API返回非JSON响应: {content_preview}"}
+
+            if result.get("code") == "0":
+                elapsed = time.time() - start_time
+                logger.debug(f"请求成功: {endpoint}, 耗时: {elapsed:.2f}s")
+                return {"success": True, "data": result.get("data")}
+            else:
+                elapsed = time.time() - start_time
+                logger.warning(f"请求失败: {endpoint}, 耗时: {elapsed:.2f}s, 错误: {result.get('message')}")
+                return {"success": False, "error": result.get("message", "API请求失败")}
                     
         except httpx.TimeoutException:
             return {"success": False, "error": "请求超时，请检查网络连接"}
         except httpx.ConnectError:
             return {"success": False, "error": "无法连接到M-Team服务器"}
         except Exception as e:
-            return {"success": False, "error": f"请求异常: {str(e)}"}
+            logger.exception("M-Team API 请求异常: %s", e)
+            return {"success": False, "error": "请求异常"}
     
     async def get_profile(self) -> Dict[str, Any]:
         """获取用户信息"""
@@ -129,12 +156,16 @@ class MTeamAPI:
             return None
         
         download_url = result["data"]
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            response = await client.get(download_url)
-            if response.status_code == 200:
-                return response.content
+        if not isinstance(download_url, str):
+            return None
+        client = get_mteam_http_client()
+        response = await _download_following_allowed_hops(
+            client, download_url, settings.MTEAM_BASE_URL
+        )
+        if response is not None and response.status_code == 200:
+            return response.content
         return None
-    
+
     async def get_categories(self) -> Dict[str, Any]:
         """获取种子分类列表
         
@@ -213,7 +244,8 @@ class MTeamAPI:
                     return {"success": False, "error": result.get("message", "查询失败")}
 
         except Exception as e:
-            return {"success": False, "error": f"请求异常: {str(e)}"}
+            logger.exception("查询 tracker 历史异常: %s", e)
+            return {"success": False, "error": "请求异常"}
 
     async def get_favorites(
         self,
@@ -271,7 +303,8 @@ class MTeamAPI:
                     "message": result.get("message", "操作失败")
                 }
         except Exception as e:
-            return {"success": False, "message": f"请求异常: {str(e)}"}
+            logger.exception("添加收藏异常: %s", e)
+            return {"success": False, "message": "请求异常"}
 
     async def remove_favorite(self, torrent_id: str) -> Dict[str, Any]:
         """取消收藏
@@ -304,7 +337,8 @@ class MTeamAPI:
                     "message": result.get("message", "操作失败")
                 }
         except Exception as e:
-            return {"success": False, "message": f"请求异常: {str(e)}"}
+            logger.exception("取消收藏异常: %s", e)
+            return {"success": False, "message": "请求异常"}
 
 
 # 折扣类型映射

@@ -5,8 +5,9 @@ from typing import Optional, List
 from datetime import datetime
 
 from database import get_db
-from models import Account, beijing_now
+from models import Account, DownloadHistory, FilterRule, beijing_now
 from services.scraper import MTeamAPI, parse_user_profile
+from utils.secret_box import encrypt_secret
 
 router = APIRouter(prefix="/accounts", tags=["账号管理"])
 
@@ -59,7 +60,7 @@ async def create_account(account: AccountCreate, db: Session = Depends(get_db)):
     
     db_account = Account(
         username=account.username,
-        api_key=account.api_key,
+        api_key=encrypt_secret(account.api_key),
         uid=profile["uid"],
         upload=profile["uploaded"],
         download=profile["downloaded"],
@@ -106,13 +107,23 @@ async def refresh_account_info(account_id: int, db: Session = Depends(get_db)):
     
     return ProfileResponse(success=False, message=result.get("error", "刷新失败"))
 
+def delete_account_with_relations(db: Session, account: Account) -> None:
+    """同一事务删除规则，历史记录解除账号关联。"""
+    db.query(FilterRule).filter(FilterRule.account_id == account.id).delete(synchronize_session=False)
+    db.query(DownloadHistory).filter(DownloadHistory.account_id == account.id).update(
+        {DownloadHistory.account_id: None},
+        synchronize_session=False,
+    )
+    db.delete(account)
+    db.commit()
+
+
 @router.delete("/{account_id}")
 async def delete_account(account_id: int, db: Session = Depends(get_db)):
-    """删除账号"""
+    """删除账号，并清理它的规则。下载历史保留，只去掉账号关联。"""
     account = db.query(Account).filter(Account.id == account_id).first()
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
-    
-    db.delete(account)
-    db.commit()
+
+    delete_account_with_relations(db, account)
     return {"success": True, "message": "删除成功"}

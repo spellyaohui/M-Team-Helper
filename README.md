@@ -69,8 +69,8 @@ docker compose up -d
 访问：
 
 - Web：`http://<主机IP>:8001`
-- API 文档：`http://<主机IP>:8001/docs`
 - 健康检查：`http://<主机IP>:8001/health`
+- API 文档：仅当 `DEBUG=True` 时提供 `/docs`
 
 > 若宿主机 **8001** 已被占用（例如部分 NAS），将映射改为 `8010:8001` 等即可。
 
@@ -150,7 +150,7 @@ sudo bash deploy.sh
 | 种子文件 | `backend/data/torrents/` |
 | 桌面版用户数据 | `%APPDATA%\mteam-helper-desktop\` |
 
-常用变量：`MTEAM_BASE_URL`（默认 `https://api.m-team.cc`）、`DATABASE_URL`、`DEBUG` 等，完整说明见 [`mteam-helper/README.md`](mteam-helper/README.md#配置说明)。
+常用变量：`MTEAM_BASE_URL`、`DATABASE_URL`、`DEBUG`、`HOST`、`MTEAM_INIT_TOKEN`、`MTEAM_SECRET_KEY` 等，完整说明见 [`mteam-helper/README.md`](mteam-helper/README.md#配置说明)。本地 `python main.py` 默认只监听 `127.0.0.1`；空库注册需安装令牌或本机访问。
 
 **请勿将 `.env`、数据库、种子目录提交到 Git**；根目录 `.gitignore` 已做屏蔽。
 

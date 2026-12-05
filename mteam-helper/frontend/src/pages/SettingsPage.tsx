@@ -31,7 +31,8 @@ import {
   PlusOutlined,
   DeleteOutlined,
 } from '@ant-design/icons';
-import { settingsApi } from '../api';
+import { settingsApi, downloaderApi } from '../api';
+import { describeRequestError } from '../utils/requestError';
 
 const { Title, Text } = Typography;
 const { Option } = Select;
@@ -122,8 +123,9 @@ const ScheduleControlForm: React.FC = () => {
       const settings = response.data.value;
       setScheduleSettings(settings);
       form.setFieldsValue({ enabled: settings.enabled });
-    } catch (error) {
+    } catch (error: any) {
       console.error('获取定时控制设置失败:', error);
+      message.error(describeRequestError(error, '获取定时控制设置失败'));
     }
   };
 
@@ -288,7 +290,7 @@ const ScheduleControlForm: React.FC = () => {
           {scheduleSettings.time_ranges.length === 0 && (
             <Alert
               title="未配置时间段"
-              description="请添加时间段来控制任务的运行时间。如果不配置时间段，所有任务将正常运行。"
+              description="已启用定时控制但未配置时间段时，所有任务保持全开。添加时间段后：当前时间不在任一时段内则默认禁止执行。"
               type="warning"
               showIcon
               style={{ marginTop: 16 }}
@@ -398,15 +400,11 @@ const SettingsPage: React.FC = () => {
   // 获取下载器列表
   const fetchDownloaders = async () => {
     try {
-      const response = await fetch('/downloaders/', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token')}`,
-        },
-      });
-      const data = await response.json();
-      setDownloaders(data);
-    } catch (error) {
+      const response = await downloaderApi.list();
+      setDownloaders(response.data);
+    } catch (error: any) {
       console.error('获取下载器列表失败:', error);
+      message.error(describeRequestError(error, '获取下载器列表失败'));
     }
   };
 
@@ -416,8 +414,9 @@ const SettingsPage: React.FC = () => {
       const response = await settingsApi.getRefreshIntervals();
       const intervals = response.data.value;
       refreshForm.setFieldsValue(intervals);
-    } catch (error) {
+    } catch (error: any) {
       console.error('获取刷新间隔设置失败:', error);
+      message.error(describeRequestError(error, '获取刷新间隔设置失败'));
     }
   };
 
@@ -427,18 +426,22 @@ const SettingsPage: React.FC = () => {
       const response = await settingsApi.getAutoDelete();
       const settings = response.data.value;
       autoDeleteForm.setFieldsValue(settings);
-    } catch (error) {
+    } catch (error: any) {
       console.error('获取自动删种设置失败:', error);
+      message.error(describeRequestError(error, '获取自动删种设置失败'));
     }
   };
 
   // 获取调度器状态
-  const fetchSchedulerStatus = async () => {
+  const fetchSchedulerStatus = async (showError = false) => {
     try {
       const response = await settingsApi.getSchedulerStatus();
       setSchedulerStatus(response.data);
-    } catch (error) {
+    } catch (error: any) {
       console.error('获取调度器状态失败:', error);
+      if (showError) {
+        message.error(describeRequestError(error, '获取调度器状态失败'));
+      }
     }
   };
 
@@ -516,11 +519,11 @@ const SettingsPage: React.FC = () => {
   useEffect(() => {
     fetchRefreshIntervals();
     fetchAutoDeleteSettings();
-    fetchSchedulerStatus();
+    fetchSchedulerStatus(true);
     fetchDownloaders();
     
-    // 每30秒刷新调度器状态
-    const interval = setInterval(fetchSchedulerStatus, 30000);
+    // 每30秒刷新调度器状态（轮询失败不重复弹 Toast）
+    const interval = setInterval(() => fetchSchedulerStatus(false), 30000);
     return () => clearInterval(interval);
   }, []);
 
@@ -542,7 +545,7 @@ const SettingsPage: React.FC = () => {
       >
         <Alert
           title="功能说明"
-          description="可以设置不同时间段内允许或禁用特定任务。例如：夜间关闭自动下载但保持过期检查，白天全部开启等。"
+          description="启用后：未配置时间段则全开；已配置时间段时，当前时间不在任一时段内则默认禁止任务。命中多个时段时取最短（最具体）的那个。"
           type="info"
           showIcon
           style={{ marginBottom: 16 }}

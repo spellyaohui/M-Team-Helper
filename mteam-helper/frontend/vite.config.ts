@@ -25,6 +25,9 @@ export default defineConfig({
       '/torrents': 'http://localhost:8001',
       '/rules': 'http://localhost:8001',
       '/history': 'http://localhost:8001',
+      '/settings': 'http://localhost:8001',
+      '/dashboard': 'http://localhost:8001',
+      '/logs': 'http://localhost:8001',
       '/health': 'http://localhost:8001',
     },
   },
@@ -45,7 +48,6 @@ export default defineConfig({
         // 更细粒度的代码分割
         manualChunks: {
           'react-vendor': ['react', 'react-dom'],
-          'react-router': ['react-router-dom'],
           'antd-core': ['antd'],
           'antd-icons': ['@ant-design/icons'],
           'http-utils': ['axios'],

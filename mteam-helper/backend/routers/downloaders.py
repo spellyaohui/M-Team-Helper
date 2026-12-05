@@ -1,20 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
+import asyncio
 
 from database import get_db
 from models import Downloader
+from utils.secret_box import encrypt_secret
+from utils.url_safety import validate_downloader_host
 from services.downloader import (
-    test_downloader_connection, 
-    get_tags, 
-    get_disk_space_info, 
+    test_downloader_connection,
+    get_tags,
+    get_disk_space_info,
     get_server_stats,
-    get_downloading_count,
-    get_seeding_count,
-    get_incomplete_torrents
+    build_live_downloader_stats,
 )
-import asyncio
+from services.qb_pool import invalidate_credentials
+from utils.cache import cache
 
 router = APIRouter(prefix="/downloaders", tags=["下载器管理"])
 
@@ -45,10 +47,21 @@ async def list_downloaders(db: Session = Depends(get_db)):
     """获取所有下载器"""
     return db.query(Downloader).all()
 
+def _ensure_downloader_host(host: str) -> None:
+    try:
+        validate_downloader_host(host)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="不允许连接到云元数据或链路本地地址")
+
+
 @router.post("/", response_model=DownloaderResponse)
 async def create_downloader(data: DownloaderCreate, db: Session = Depends(get_db)):
     """添加下载器"""
-    downloader = Downloader(**data.model_dump())
+    _ensure_downloader_host(data.host)
+    payload = data.model_dump()
+    if payload.get("password"):
+        payload["password"] = encrypt_secret(payload["password"])
+    downloader = Downloader(**payload)
     db.add(downloader)
     db.commit()
     db.refresh(downloader)
@@ -57,6 +70,7 @@ async def create_downloader(data: DownloaderCreate, db: Session = Depends(get_db
 @router.post("/test")
 async def test_connection_direct(data: DownloaderCreate):
     """直接测试下载器连接（不需要先保存）"""
+    _ensure_downloader_host(data.host)
     # 创建临时下载器对象用于测试
     class TempDownloader:
         pass
@@ -79,6 +93,7 @@ async def test_connection(downloader_id: int, db: Session = Depends(get_db)):
     downloader = db.query(Downloader).filter(Downloader.id == downloader_id).first()
     if not downloader:
         raise HTTPException(status_code=404, detail="下载器不存在")
+    _ensure_downloader_host(downloader.host)
     
     result = await test_downloader_connection(downloader)
     return result
@@ -92,7 +107,49 @@ async def delete_downloader(downloader_id: int, db: Session = Depends(get_db)):
     
     db.delete(downloader)
     db.commit()
+    invalidate_credentials()
+    cache.clear()
     return {"success": True}
+
+
+class DownloaderUpdate(BaseModel):
+    name: Optional[str] = None
+    type: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    use_ssl: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+@router.put("/{downloader_id}", response_model=DownloaderResponse)
+async def update_downloader(
+    downloader_id: int,
+    data: DownloaderUpdate,
+    db: Session = Depends(get_db),
+):
+    """更新下载器。密码留空表示不修改。"""
+    downloader = db.query(Downloader).filter(Downloader.id == downloader_id).first()
+    if not downloader:
+        raise HTTPException(status_code=404, detail="下载器不存在")
+
+    payload = data.model_dump(exclude_unset=True)
+    if "host" in payload and payload["host"] is not None:
+        _ensure_downloader_host(payload["host"])
+    if "password" in payload:
+        if payload["password"]:
+            payload["password"] = encrypt_secret(payload["password"])
+        else:
+            payload.pop("password")
+
+    for field, value in payload.items():
+        setattr(downloader, field, value)
+    db.commit()
+    db.refresh(downloader)
+    invalidate_credentials()
+    cache.clear()
+    return downloader
 
 
 @router.get("/{downloader_id}/tags")
@@ -136,97 +193,11 @@ async def get_downloader_stats(downloader_id: int, db: Session = Depends(get_db)
 
 @router.get("/stats")
 async def get_all_downloaders_stats(db: Session = Depends(get_db)):
-    """获取所有下载器的状态信息（用于仪表盘局部刷新）"""
+    """获取所有下载器的状态信息（与仪表盘共用同一份快照实现）"""
     downloaders = db.query(Downloader).all()
-    
-    async def fetch_downloader_stats_safe(downloader) -> Dict[str, Any]:
-        """安全获取单个下载器状态"""
-        basic_info = {
-            "id": downloader.id,
-            "name": downloader.name,
-            "type": downloader.type,
-            "is_active": downloader.is_active,
-            "downloading_count": 0,
-            "seeding_count": 0,
-            "incomplete_torrents": [],
-            "download_speed": 0,
-            "upload_speed": 0,
-            "connection_status": "checking" if downloader.is_active else "offline",
-            "free_space_gb": 0,  # 剩余磁盘空间（GB）
-            "free_space_bytes": 0  # 剩余磁盘空间（字节）
-        }
-        
-        if not downloader.is_active:
-            return basic_info
-        
-        try:
-            # 增加超时时间到3秒，确保有足够时间获取磁盘空间信息
-            downloading_count, seeding_count, incomplete_torrents, server_stats = await asyncio.wait_for(
-                asyncio.gather(
-                    get_downloading_count(downloader),
-                    get_seeding_count(downloader),
-                    get_incomplete_torrents(downloader),
-                    get_server_stats(downloader),
-                    return_exceptions=True
-                ),
-                timeout=3.0  # 增加到3秒
-            )
-            
-            # 处理异常结果
-            has_error = False
-            if isinstance(downloading_count, Exception):
-                downloading_count = 0
-                has_error = True
-            if isinstance(seeding_count, Exception):
-                seeding_count = 0
-                has_error = True
-            if isinstance(incomplete_torrents, Exception):
-                incomplete_torrents = []
-                has_error = True
-            if isinstance(server_stats, Exception):
-                server_stats = None
-                has_error = True
-            
-            # 更新基础信息
-            basic_info.update({
-                "downloading_count": downloading_count,
-                "seeding_count": seeding_count,
-                "incomplete_torrents": incomplete_torrents,
-            })
-            
-            # 从服务器统计信息中提取速度和磁盘空间数据
-            if server_stats and not isinstance(server_stats, Exception):
-                basic_info.update({
-                    "download_speed": server_stats.get("dl_info_speed", 0),
-                    "upload_speed": server_stats.get("up_info_speed", 0),
-                    "connection_status": server_stats.get("connection_status", "connected"),
-                    "free_space_gb": server_stats.get("free_space_gb", 0),
-                    "free_space_bytes": server_stats.get("free_space_bytes", 0)
-                })
-            elif has_error:
-                basic_info["connection_status"] = "error"
-            else:
-                basic_info["connection_status"] = "connected"
-                
-        except asyncio.TimeoutError:
-            print(f"[DownloaderStats] 获取下载器 {downloader.name} 数据超时（3秒）")
-            basic_info["connection_status"] = "timeout"
-        except Exception as e:
-            print(f"[DownloaderStats] 获取下载器 {downloader.name} 数据失败: {e}")
-            basic_info["connection_status"] = "error"
-        
-        return basic_info
-    
-    # 并发获取所有下载器状态
     downloader_stats = await asyncio.gather(
-        *[fetch_downloader_stats_safe(d) for d in downloaders],
-        return_exceptions=True
+        *[build_live_downloader_stats(downloader) for downloader in downloaders],
+        return_exceptions=True,
     )
-    
-    # 过滤掉异常结果
-    valid_stats = [
-        stats for stats in downloader_stats 
-        if isinstance(stats, dict)
-    ]
-    
+    valid_stats = [stats for stats in downloader_stats if isinstance(stats, dict)]
     return {"downloader_stats": valid_stats}

@@ -8,8 +8,9 @@ import asyncio
 
 from database import get_db
 from models import Account, DownloadHistory, FilterRule, Downloader, beijing_now
-from services.downloader import get_downloading_count, get_incomplete_torrents, get_seeding_count, get_server_stats
+from services.downloader import build_live_downloader_stats
 from utils.cache import cached, cache_key_with_params
+from utils.logger import api_logger as logger
 
 router = APIRouter(prefix="/dashboard", tags=["仪表盘"])
 
@@ -159,17 +160,23 @@ async def get_dashboard_data(db: Session = Depends(get_db)):
         ) for history, username in recent_history
     ]
     
-    # 下载趋势（最近7天）
-    download_trends = {}
-    for i in range(7):
-        date = beijing_now() - timedelta(days=i)
-        date_str = date.strftime('%Y-%m-%d')
-        
-        count = db.query(DownloadHistory).filter(
-            func.date(DownloadHistory.created_at) == date.date()
-        ).count()
-        
-        download_trends[date_str] = count
+    # 下载趋势（最近 7 天，一次分组）
+    trend_start = beijing_now() - timedelta(days=6)
+    trend_rows = db.query(
+        func.strftime("%Y-%m-%d", DownloadHistory.created_at),
+        func.count(DownloadHistory.id),
+    ).filter(
+        DownloadHistory.created_at >= trend_start
+    ).group_by(
+        func.strftime("%Y-%m-%d", DownloadHistory.created_at)
+    ).all()
+    download_trends = {
+        (beijing_now() - timedelta(days=i)).strftime("%Y-%m-%d"): 0
+        for i in range(7)
+    }
+    for day, count in trend_rows:
+        if day in download_trends:
+            download_trends[day] = count
     
     return DashboardData(
         system_stats=system_stats,
@@ -259,56 +266,35 @@ async def get_downloader_stats(db: Session = Depends(get_db)):
         )
     
     async def fetch_downloader_stats_safe(downloader) -> DownloaderStats:
-        """安全获取单个下载器状态，超时或失败时返回基础信息"""
+        """安全获取单个下载器状态。qBittorrent 只读一份快照。"""
         basic_stats = create_basic_downloader_stats(downloader)
-        
+
         if not downloader.is_active:
             return basic_stats
-        
+
         try:
-            # 使用 5 秒超时时间
-            downloading_count, seeding_count, incomplete_torrents, server_stats = await asyncio.wait_for(
-                asyncio.gather(
-                    get_downloading_count(downloader),
-                    get_seeding_count(downloader),
-                    get_incomplete_torrents(downloader),
-                    get_server_stats(downloader),
-                    return_exceptions=True
-                ),
-                timeout=5.0
-            )
-            
-            # 检查是否有异常
-            if isinstance(downloading_count, Exception):
-                downloading_count = 0
-            if isinstance(seeding_count, Exception):
-                seeding_count = 0
-            if isinstance(incomplete_torrents, Exception):
-                incomplete_torrents = []
-            if isinstance(server_stats, Exception):
-                server_stats = {}
-            
-            # 更新统计信息
-            basic_stats.downloading_count = downloading_count
-            basic_stats.seeding_count = seeding_count
-            basic_stats.incomplete_torrents = incomplete_torrents[:5]  # 只返回前5个
-            basic_stats.connection_status = "在线"
-            
-            # 服务器统计信息
-            if server_stats:
-                basic_stats.download_speed = server_stats.get('dl_info_speed', 0)
-                basic_stats.upload_speed = server_stats.get('up_info_speed', 0)
-                basic_stats.free_space_bytes = server_stats.get('free_space_bytes', 0)
-                basic_stats.free_space_gb = server_stats.get('free_space_gb', 0)
-            
-            return basic_stats
-            
+            live = await asyncio.wait_for(build_live_downloader_stats(downloader), timeout=20.0)
         except asyncio.TimeoutError:
             basic_stats.connection_status = "超时"
             return basic_stats
         except Exception as e:
-            basic_stats.connection_status = f"错误: {str(e)[:20]}"
+            logger.exception("获取下载器状态失败: %s", e)
+            basic_stats.connection_status = "错误"
             return basic_stats
+
+        if live.get("connection_status") == "错误":
+            basic_stats.connection_status = "错误"
+            return basic_stats
+
+        basic_stats.downloading_count = live.get("downloading_count", 0)
+        basic_stats.seeding_count = live.get("seeding_count", 0)
+        basic_stats.incomplete_torrents = (live.get("incomplete_torrents") or [])[:5]
+        basic_stats.connection_status = "在线"
+        basic_stats.download_speed = live.get("download_speed", 0)
+        basic_stats.upload_speed = live.get("upload_speed", 0)
+        basic_stats.free_space_bytes = live.get("free_space_bytes", 0)
+        basic_stats.free_space_gb = live.get("free_space_gb", 0)
+        return basic_stats
     
     # 并发获取所有下载器状态
     downloader_stats = await asyncio.gather(

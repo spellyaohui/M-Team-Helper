@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { App, Table, Button, Modal, Form, Input, Select, InputNumber, Space, Tag, Popconfirm, Switch, Card } from 'antd';
-import { PlusOutlined, ApiOutlined, DeleteOutlined } from '@ant-design/icons';
+import { PlusOutlined, ApiOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
 import { downloaderApi } from '../api';
+import { useTableHeight } from '../hooks/useTableHeight';
 
 interface Downloader {
   id: number;
@@ -19,31 +20,11 @@ export default function DownloaderPage() {
   const [downloaders, setDownloaders] = useState<Downloader[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<Downloader | null>(null);
   const [testing, setTesting] = useState<number | null>(null);
   const [form] = Form.useForm();
 
-  // 动态计算表格高度
-  const [tableHeight, setTableHeight] = useState(500);
-  const tableContainerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    // 使用 ResizeObserver 监听容器高度变化
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        // 减去表头高度 (~55px) 和分页器高度 (~64px) 及预留缓冲
-        const height = entry.contentRect.height - 80;
-        setTableHeight(Math.max(200, height));
-      }
-    });
-
-    if (tableContainerRef.current) {
-      resizeObserver.observe(tableContainerRef.current);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
+  const { containerRef: tableContainerRef, tableHeight } = useTableHeight(80);
 
   const fetchDownloaders = async () => {
     setLoading(true);
@@ -60,15 +41,50 @@ export default function DownloaderPage() {
     fetchDownloaders(); 
   }, []);
 
-  const handleAdd = async (values: any) => {
+  const openCreate = () => {
+    setEditing(null);
+    form.resetFields();
+    form.setFieldsValue({ use_ssl: false, is_active: true });
+    setModalOpen(true);
+  };
+
+  const openEdit = (downloader: Downloader) => {
+    setEditing(downloader);
+    form.setFieldsValue({
+      ...downloader,
+      password: undefined,
+    });
+    setModalOpen(true);
+  };
+
+  const handleSubmit = async (values: any) => {
     try {
-      await downloaderApi.create(values);
-      message.success('添加成功');
+      if (editing) {
+        const payload = { ...values };
+        if (!payload.password) {
+          delete payload.password;
+        }
+        await downloaderApi.update(editing.id, payload);
+        message.success('已保存');
+      } else {
+        await downloaderApi.create(values);
+        message.success('添加成功');
+      }
       setModalOpen(false);
+      setEditing(null);
       form.resetFields();
       fetchDownloaders();
     } catch (e: any) {
-      message.error(e.response?.data?.detail || '添加失败');
+      message.error(e.response?.data?.detail || '保存失败');
+    }
+  };
+
+  const handleToggle = async (downloader: Downloader, isActive: boolean) => {
+    try {
+      await downloaderApi.update(downloader.id, { is_active: isActive });
+      fetchDownloaders();
+    } catch (e: any) {
+      message.error(e.response?.data?.detail || '更新状态失败');
     }
   };
 
@@ -114,13 +130,18 @@ export default function DownloaderPage() {
       title: '状态', 
       dataIndex: 'is_active', 
       key: 'is_active',
-      render: (v: boolean) => <Tag color={v ? 'green' : 'red'}>{v ? '启用' : '禁用'}</Tag>
+      render: (v: boolean, record: Downloader) => (
+        <Switch checked={v} checkedChildren="启用" unCheckedChildren="停用" onChange={(checked) => handleToggle(record, checked)} />
+      )
     },
     {
       title: '操作',
       key: 'action',
       render: (_: any, r: Downloader) => (
         <Space>
+          <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>
+            编辑
+          </Button>
           <Button 
             size="small" 
             icon={<ApiOutlined />} 
@@ -146,7 +167,7 @@ export default function DownloaderPage() {
         styles={{ body: { padding: 0, flex: 1, overflow: 'hidden' } }}
         title="下载器列表"
         extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
             添加下载器
           </Button>
         }
@@ -164,8 +185,13 @@ export default function DownloaderPage() {
       </Card>
 
       {/* 添加下载器弹窗 */}
-      <Modal title="添加下载器" open={modalOpen} onCancel={() => setModalOpen(false)} onOk={() => form.submit()}>
-        <Form form={form} layout="vertical" onFinish={handleAdd}>
+      <Modal
+        title={editing ? '编辑下载器' : '添加下载器'}
+        open={modalOpen}
+        onCancel={() => { setModalOpen(false); setEditing(null); }}
+        onOk={() => form.submit()}
+      >
+        <Form form={form} layout="vertical" onFinish={handleSubmit}>
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input placeholder="如：本地qBittorrent" />
           </Form.Item>
@@ -188,8 +214,13 @@ export default function DownloaderPage() {
             <Input placeholder="下载器登录用户名" />
           </Form.Item>
           <Form.Item name="password" label="密码">
-            <Input.Password placeholder="下载器登录密码" />
+            <Input.Password placeholder={editing ? '留空则不修改密码' : '下载器登录密码'} />
           </Form.Item>
+          {editing && (
+            <Form.Item name="is_active" label="启用" valuePropName="checked">
+              <Switch checkedChildren="启用" unCheckedChildren="停用" />
+            </Form.Item>
+          )}
         </Form>
       </Modal>
     </div>

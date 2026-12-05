@@ -12,6 +12,7 @@ from services.scheduler import check_expired_torrents, cancel_precise_delete
 from services.downloader import (
     get_torrent_info,
     get_torrent_info_with_tags,
+    get_all_torrents_with_details,
     add_torrent,
     get_tags,
     create_tags,
@@ -19,11 +20,25 @@ from services.downloader import (
     resume_torrent,
     delete_torrent,
     normalize_torrent_status,
+    torrent_is_completed,
 )
 from config import TORRENT_DIR
+from utils.beijing_time import parse_to_beijing_naive
+from utils.torrent_files import discard_torrent_file
 from utils.cache import cached, cache_key_with_params
+from utils.logger import api_logger as logger
+from utils.path_safety import resolve_under_dir, sanitize_upload_filename
+from utils.http_errors import reraise_http_or_generic
+from utils.history_records import (
+    apply_history_fields,
+    commit_history_or_cleanup_orphan,
+    find_account_torrent_history,
+    is_reusable_status,
+)
 
 router = APIRouter(prefix="/history", tags=["下载历史"])
+
+MAX_TORRENT_UPLOAD_BYTES = 20 * 1024 * 1024
 
 class HistoryResponse(BaseModel):
     id: int
@@ -162,7 +177,7 @@ async def list_history(
     
     total_time = (time.time() - start_time) * 1000
     
-    print(f"[History] 第{page}页查询性能: 总耗时={total_time:.2f}ms, 计数={count_time:.2f}ms, 记录数={len(items)}, 总数={total}")
+    logger.info(f"[History] 第{page}页查询性能: 总耗时={total_time:.2f}ms, 计数={count_time:.2f}ms, 记录数={len(items)}, 总数={total}")
     
     return HistoryListResponse(total=total, data=items)
 
@@ -179,42 +194,53 @@ async def check_expired_status(db: Session = Depends(get_db)):
     ).all()
     
     result = []
-    
+
+    rule_ids = {record.rule_id for record in records if record.rule_id}
+    rules_by_id = {}
+    if rule_ids:
+        rules_by_id = {
+            rule.id: rule
+            for rule in db.query(FilterRule).filter(FilterRule.id.in_(rule_ids)).all()
+        }
+    downloader_ids = {record.downloader_id for record in records if record.downloader_id}
+    torrent_maps = {}
+    if downloader_ids:
+        downloaders = db.query(Downloader).filter(Downloader.id.in_(downloader_ids)).all()
+        for downloader in downloaders:
+            try:
+                torrents = await get_all_torrents_with_details(downloader)
+                torrent_maps[downloader.id] = {
+                    (item.get("hash") or "").lower(): item for item in torrents
+                }
+            except Exception as exc:
+                logger.info("[History] 查询下载器种子失败: %s", exc)
+                torrent_maps[downloader.id] = None
+
     for record in records:
         is_expired = record.discount_end_time < now if record.discount_end_time else False
-        
-        # 获取规则标签
-        rule = db.query(FilterRule).filter(FilterRule.id == record.rule_id).first()
+        rule = rules_by_id.get(record.rule_id)
         rule_tags = rule.tags if rule and rule.tags else []
-        
-        # 获取下载器中的种子信息
+
         torrent_info = None
         torrent_tags = []
         should_delete = False
-        
-        if record.downloader_id:
-            downloader = db.query(Downloader).filter(Downloader.id == record.downloader_id).first()
-            if downloader:
-                try:
-                    torrent_info = await get_torrent_info_with_tags(downloader, record.info_hash)
-                    if torrent_info:
-                        torrent_tags = torrent_info.get("tags", [])
-                        
-                        # 判断是否应该删除
-                        if (is_expired and 
-                            not torrent_info.get("is_completed", False) and
-                            record.status not in ["completed", "expired_deleted", "failed"]):
-                            
-                            # 检查标签匹配
-                            rule_tags_set = set(rule_tags)
-                            torrent_tags_set = set(torrent_tags)
-                            
-                            if not rule_tags_set or rule_tags_set.intersection(torrent_tags_set):
-                                should_delete = True
-                                
-                except Exception as e:
-                    torrent_info = {"error": str(e)}
-        
+        torrent_map = torrent_maps.get(record.downloader_id) if record.downloader_id else {}
+        if torrent_map is None:
+            torrent_info = {"error": "查询失败"}
+        elif torrent_map:
+            torrent_info = torrent_map.get((record.info_hash or "").lower())
+            if torrent_info:
+                torrent_tags = torrent_info.get("tags") or []
+                if (
+                    is_expired
+                    and not torrent_info.get("is_completed", False)
+                    and record.status not in ["completed", "expired_deleted", "failed"]
+                ):
+                    rule_tags_set = set(rule_tags)
+                    torrent_tags_set = set(torrent_tags)
+                    if not rule_tags_set or rule_tags_set.intersection(torrent_tags_set):
+                        should_delete = True
+
         result.append(TorrentStatusResponse(
             id=record.id,
             torrent_name=record.torrent_name,
@@ -245,8 +271,12 @@ async def upload_torrent_file(
 ):
     """上传种子文件并添加到下载器"""
     
-    # 验证文件类型
-    if not file.filename.endswith('.torrent'):
+    # 验证文件类型：只用 basename，禁止路径穿越
+    try:
+        safe_name = sanitize_upload_filename(file.filename)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的文件名")
+    if not safe_name.lower().endswith('.torrent'):
         raise HTTPException(status_code=400, detail="只支持.torrent文件")
     
     # 获取下载器
@@ -255,8 +285,10 @@ async def upload_torrent_file(
         raise HTTPException(status_code=404, detail="下载器不存在")
     
     try:
-        # 读取文件内容
-        content = await file.read()
+        # 读取文件内容并限制大小
+        content = await file.read(MAX_TORRENT_UPLOAD_BYTES + 1)
+        if len(content) > MAX_TORRENT_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="种子文件过大")
         
         # 从种子文件中提取种子ID和促销信息
         torrent_id = None
@@ -264,6 +296,7 @@ async def upload_torrent_file(
         discount_type = None
         discount_end_time = None
         torrent_size = 0.0
+        torrent_images = None
         
         try:
             # 解析种子文件
@@ -278,14 +311,14 @@ async def upload_torrent_file(
             # comment字段直接就是种子ID（纯数字）
             if comment and comment.isdigit():
                 torrent_id = comment
-                print(f"[Upload] 从comment字段提取到种子ID: {torrent_id}")
+                logger.info(f"[Upload] 从comment字段提取到种子ID: {torrent_id}")
             
             # 获取种子内部名称（下载器使用的名称）
             info = torrent_data.get(b'info', {})
             internal_name = info.get(b'name', b'')
             if isinstance(internal_name, bytes):
                 torrent_internal_name = internal_name.decode('utf-8')
-                print(f"[Upload] 种子内部名称: {torrent_internal_name}")
+                logger.info(f"[Upload] 种子内部名称: {torrent_internal_name}")
             
             # 获取种子大小
             if b'length' in info:
@@ -295,7 +328,6 @@ async def upload_torrent_file(
                 torrent_size = sum(f.get(b'length', 0) for f in info[b'files'])
             
             # 如果有关联账号和种子ID，通过API查询促销信息和图片
-            torrent_images = None
             if account_id and torrent_id:
                 account = db.query(Account).filter(Account.id == account_id).first()
                 if account and account.api_key:
@@ -310,36 +342,34 @@ async def upload_torrent_file(
                             discount_type = status.get("discount", "NORMAL")
                             discount_end_time_raw = status.get("discountEndTime")
                             
-                            # 解析促销到期时间
-                            if discount_end_time_raw:
-                                try:
-                                    if isinstance(discount_end_time_raw, (int, float)):
-                                        # 时间戳格式（毫秒）
-                                        discount_end_time = datetime.fromtimestamp(
-                                            discount_end_time_raw / 1000 if discount_end_time_raw > 1e10 else discount_end_time_raw
-                                        )
-                                    elif isinstance(discount_end_time_raw, str):
-                                        # ISO格式字符串
-                                        discount_end_time = datetime.fromisoformat(discount_end_time_raw.replace("Z", "+00:00"))
-                                except Exception as e:
-                                    print(f"[Upload] 解析促销到期时间失败: {e}")
+                            discount_end_time = parse_to_beijing_naive(discount_end_time_raw)
                             
                             # 获取封面图片
                             parsed_torrent = parse_torrent(torrent_detail)
                             torrent_images = parsed_torrent.get("images")
                             
-                            print(f"[Upload] 查询到促销信息: {discount_type}, 到期时间: {discount_end_time}, 图片数: {len(torrent_images) if torrent_images else 0}")
+                            logger.info(f"[Upload] 查询到促销信息: {discount_type}, 到期时间: {discount_end_time}, 图片数: {len(torrent_images) if torrent_images else 0}")
                         else:
-                            print(f"[Upload] 查询种子详情失败: {detail_result.get('error')}")
+                            logger.info(f"[Upload] 查询种子详情失败: {detail_result.get('error')}")
                     except Exception as e:
-                        print(f"[Upload] 查询促销信息失败: {e}")
+                        logger.info(f"[Upload] 查询促销信息失败: {e}")
                         
         except Exception as e:
-            print(f"[Upload] 解析种子文件失败: {e}")
+            logger.info(f"[Upload] 解析种子文件失败: {e}")
+
+        resolved_torrent_id = torrent_id or None
+        reusable_row = None
+        if account_id and resolved_torrent_id:
+            reusable_row = find_account_torrent_history(db, account_id, resolved_torrent_id)
+            if reusable_row and not is_reusable_status(reusable_row.status):
+                raise HTTPException(status_code=409, detail="该种子已存在下载记录")
         
-        # 保存种子文件
-        torrent_filename = f"upload_{beijing_now().strftime('%Y%m%d_%H%M%S')}_{file.filename}"
-        torrent_path = TORRENT_DIR / torrent_filename
+        # 保存种子文件（resolve 后必须仍在 TORRENT_DIR）
+        torrent_filename = f"upload_{beijing_now().strftime('%Y%m%d_%H%M%S')}_{safe_name}"
+        try:
+            torrent_path = resolve_under_dir(TORRENT_DIR, torrent_filename)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="非法的种子保存路径")
         
         with open(torrent_path, "wb") as f:
             f.write(content)
@@ -362,12 +392,11 @@ async def upload_torrent_file(
             raise HTTPException(status_code=500, detail="添加种子到下载器失败")
         
         # 使用种子内部名称（与下载器一致），如果没有则使用文件名
-        display_name = torrent_internal_name or file.filename.replace('.torrent', '').replace('[M-TEAM]', '')
+        display_name = torrent_internal_name or safe_name.replace('.torrent', '').replace('[M-TEAM]', '')
         
-        # 创建下载历史记录
-        history_record = DownloadHistory(
-            account_id=account_id,
-            torrent_id=torrent_id or f"upload_{info_hash[:8]}",
+        # 创建或复用下载历史（同账号同 torrent_id 的已删/失败行）
+        final_torrent_id = torrent_id or f"upload_{info_hash[:8]}"
+        history_fields = dict(
             torrent_name=display_name,
             torrent_size=torrent_size,
             rule_id=None,
@@ -376,18 +405,41 @@ async def upload_torrent_file(
             info_hash=info_hash if info_hash != "unknown" else None,
             discount_type=discount_type,
             discount_end_time=discount_end_time,
-            images=torrent_images,  # 保存封面图片 URL
-            created_at=beijing_now()
+            images=torrent_images,
+            created_at=beijing_now(),
         )
-        
-        db.add(history_record)
-        db.commit()
-        
+        if reusable_row:
+            history_record = apply_history_fields(reusable_row, **history_fields)
+        else:
+            # 推送后可能才有 upload_xxx 作为 torrent_id，再查一次
+            existing_after = find_account_torrent_history(db, account_id, final_torrent_id)
+            if existing_after and is_reusable_status(existing_after.status):
+                history_record = apply_history_fields(existing_after, **history_fields)
+            elif existing_after:
+                raise HTTPException(status_code=409, detail="该种子已存在下载记录")
+            else:
+                history_record = DownloadHistory(
+                    account_id=account_id,
+                    torrent_id=final_torrent_id,
+                    **history_fields,
+                )
+                db.add(history_record)
+        saved = await commit_history_or_cleanup_orphan(
+            db,
+            info_hash=info_hash if info_hash != "unknown" else None,
+            downloader=downloader,
+            torrent_name=display_name,
+        )
+        if not saved:
+            raise HTTPException(status_code=409, detail="该种子已存在下载记录")
+
+        discard_torrent_file(torrent_path)
+
         return {
             "success": True,
             "message": "种子文件上传成功",
             "data": {
-                "filename": file.filename,
+                "filename": safe_name,
                 "torrent_name": display_name,
                 "info_hash": info_hash,
                 "downloader": downloader.name,
@@ -404,11 +456,7 @@ async def upload_torrent_file(
         # 清理已保存的文件
         if 'torrent_path' in locals() and torrent_path.exists():
             os.remove(torrent_path)
-        
-        raise HTTPException(
-            status_code=500,
-            detail=f"上传失败: {str(e)}"
-        )
+        reraise_http_or_generic(e, detail="上传失败")
 
 
 @router.get("/downloader-tags/{downloader_id}")
@@ -425,10 +473,7 @@ async def get_downloader_tags(downloader_id: int, db: Session = Depends(get_db))
             "tags": tags
         }
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"获取标签失败: {str(e)}"
-        )
+        reraise_http_or_generic(e, detail="获取标签失败")
 
 
 @router.post("/sync-status")
@@ -459,7 +504,7 @@ async def sync_download_status(
         for downloader in downloaders:
             try:
                 torrents = await get_all_torrents_with_details(downloader)
-                print(f"[Import] 下载器 {downloader.name} 中有 {len(torrents)} 个种子")
+                logger.info(f"[Import] 下载器 {downloader.name} 中有 {len(torrents)} 个种子")
                 
                 for torrent in torrents:
                     info_hash = torrent.get("hash", "").lower()
@@ -493,12 +538,12 @@ async def sync_download_status(
                     imported_count += 1
                     
             except Exception as e:
-                print(f"[Import] 从下载器 {downloader.name} 导入失败: {e}")
+                logger.info(f"[Import] 从下载器 {downloader.name} 导入失败: {e}")
                 continue
         
         if imported_count > 0:
             db.commit()
-            print(f"[Import] 导入完成，新增 {imported_count} 条记录")
+            logger.info(f"[Import] 导入完成，新增 {imported_count} 条记录")
     
     # 同步状态 - 优化：使用 JOIN 查询避免 N+1 问题
     from sqlalchemy.orm import joinedload
@@ -533,8 +578,8 @@ async def sync_download_status(
             continue
         
         try:
-            # 批量获取该下载器的所有种子信息
-            all_torrents = await get_all_torrents_with_details(downloader)
+            # 同步会把缺失种子标成已删除，必须读实时列表
+            all_torrents = await get_all_torrents_with_details(downloader, fresh=True)
             torrent_info_map = {t.get("hash", "").lower(): t for t in all_torrents}
             
             # 批量更新该下载器的所有记录
@@ -550,7 +595,7 @@ async def sync_download_status(
                         new_status = normalize_torrent_status(
                             torrent_info.get("state", ""),
                             torrent_info.get("progress", 0),
-                            torrent_info.get("is_completed", False)
+                            torrent_is_completed(torrent_info),
                         )
                         
                         if new_status and record.status != new_status:
@@ -558,11 +603,11 @@ async def sync_download_status(
                             updated_count += 1
                             
                 except Exception as e:
-                    print(f"[History] 同步种子状态失败 {record.torrent_name}: {e}")
+                    logger.info(f"[History] 同步种子状态失败 {record.torrent_name}: {e}")
                     continue
                     
         except Exception as e:
-            print(f"[History] 获取下载器 {downloader.name} 种子列表失败: {e}")
+            logger.info(f"[History] 获取下载器 {downloader.name} 种子列表失败: {e}")
             continue
     
     db.commit()
@@ -622,7 +667,7 @@ async def import_from_downloader(
         try:
             # 获取下载器中的所有种子
             torrents = await get_all_torrents_with_details(downloader)
-            print(f"[Import] 下载器 {downloader.name} 中有 {len(torrents)} 个种子")
+            logger.info(f"[Import] 下载器 {downloader.name} 中有 {len(torrents)} 个种子")
             
             for torrent in torrents:
                 info_hash = torrent.get("hash", "").lower()
@@ -658,7 +703,7 @@ async def import_from_downloader(
                 imported_count += 1
                 
         except Exception as e:
-            print(f"[Import] 从下载器 {downloader.name} 导入失败: {e}")
+            logger.info(f"[Import] 从下载器 {downloader.name} 导入失败: {e}")
             error_count += 1
             continue
     
@@ -731,7 +776,7 @@ async def delete_history(history_id: int, db: Session = Depends(get_db)):
     if not history:
         raise HTTPException(status_code=404, detail="记录不存在")
     
-    print(f"[History] 删除记录: id={history_id}, status={history.status}, info_hash={history.info_hash}, downloader_id={history.downloader_id}")
+    logger.info(f"[History] 删除记录: id={history_id}, status={history.status}, info_hash={history.info_hash}, downloader_id={history.downloader_id}")
     
     # 如果有关联的下载器和 info_hash，尝试删除下载器中的种子
     torrent_deleted = False
@@ -741,20 +786,20 @@ async def delete_history(history_id: int, db: Session = Depends(get_db)):
             try:
                 torrent_deleted = await delete_torrent(downloader, history.info_hash, delete_files=True)
                 if torrent_deleted:
-                    print(f"[History] 已从下载器删除种子: {history.torrent_name}")
+                    logger.info(f"[History] 已从下载器删除种子: {history.torrent_name}")
             except Exception as e:
                 # 下载器中种子可能已被删除，忽略错误
-                print(f"[History] 删除下载器种子时出错（可能已不存在）: {e}")
+                logger.info(f"[History] 删除下载器种子时出错（可能已不存在）: {e}")
     
     # 无论下载器删除是否成功，都删除数据库记录
     try:
         db.delete(history)
         db.commit()
-        print(f"[History] 数据库记录删除成功: {history.torrent_name}")
+        logger.info(f"[History] 数据库记录删除成功: {history.torrent_name}")
     except Exception as e:
         db.rollback()
-        print(f"[History] 数据库记录删除失败: {e}")
-        raise HTTPException(status_code=500, detail=f"删除数据库记录失败: {str(e)}")
+        logger.info(f"[History] 数据库记录删除失败: {e}")
+        reraise_http_or_generic(e, detail="删除数据库记录失败")
     
     message = "删除成功"
     if history.info_hash and history.downloader_id:
@@ -883,10 +928,10 @@ async def clear_history(
                     deleted = await delete_torrent(downloader, record.info_hash, delete_files=True)
                     if deleted:
                         torrent_deleted_count += 1
-                        print(f"[History] 已从下载器删除种子: {record.torrent_name}")
+                        logger.info(f"[History] 已从下载器删除种子: {record.torrent_name}")
                 except Exception as e:
                     # 下载器中种子可能已被删除，忽略错误
-                    print(f"[History] 删除下载器种子时出错（可能已不存在）: {e}")
+                    logger.info(f"[History] 删除下载器种子时出错（可能已不存在）: {e}")
     
     # 删除数据库记录
     count = len(records)

@@ -147,6 +147,84 @@ def backfill_filter_rule_sort_order():
             logger.info("规则 sort_order 已完整，无需填充")
 
 
+def ensure_download_history_unique_index():
+    """去重后为 download_history(account_id, torrent_id) 建立唯一索引。
+
+    已有重复：每个组合只保留 id 最大的一条（最新），再创建索引。
+    该逻辑属于 auto_migrate 单一路径，不要再写到 database.run_migrations。
+    """
+    logger.info("检查 download_history 唯一索引 ...")
+    with engine.connect() as conn:
+        tables = conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='download_history'"
+        )).fetchall()
+        if not tables:
+            logger.info("download_history 不存在，跳过唯一索引")
+            return
+
+        indexes = conn.execute(text("PRAGMA index_list(download_history)")).fetchall()
+        names = [row[1] for row in indexes]
+        if "uq_history_account_torrent" in names:
+            logger.info("唯一索引已存在，跳过")
+            return
+
+        deleted = conn.execute(text(
+            """
+            DELETE FROM download_history
+            WHERE id NOT IN (
+                SELECT MAX(id) FROM download_history
+                GROUP BY account_id, torrent_id
+            )
+            """
+        ))
+        removed = deleted.rowcount if deleted.rowcount and deleted.rowcount > 0 else 0
+        if removed:
+            logger.info(f"已删除 {removed} 条重复下载历史（保留最新）")
+
+        conn.execute(text(
+            "CREATE UNIQUE INDEX uq_history_account_torrent "
+            "ON download_history (account_id, torrent_id)"
+        ))
+        conn.commit()
+        logger.info("已创建 uq_history_account_torrent 唯一索引")
+
+
+def ensure_single_admin_index():
+    """空库注册只允许一名管理员：对 is_admin=1 建部分唯一索引。
+
+    已有多名管理员时跳过，避免破坏性迁库。
+    """
+    logger.info("检查 users 单管理员唯一索引 ...")
+    with engine.connect() as conn:
+        tables = conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+        )).fetchall()
+        if not tables:
+            logger.info("users 表不存在，跳过单管理员索引")
+            return
+
+        indexes = conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='uq_users_single_admin'"
+        )).fetchall()
+        if indexes:
+            logger.info("单管理员唯一索引已存在，跳过")
+            return
+
+        admin_count = conn.execute(text(
+            "SELECT COUNT(*) FROM users WHERE is_admin = 1"
+        )).scalar()
+        if admin_count and admin_count > 1:
+            logger.warning("已存在多名管理员，跳过单管理员唯一索引")
+            return
+
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_single_admin "
+            "ON users(is_admin) WHERE is_admin = 1"
+        ))
+        conn.commit()
+        logger.info("已创建 uq_users_single_admin 唯一索引")
+
+
 def check_and_migrate_table(model_class, table_name: str = None) -> dict:
     """检查并迁移单个表
 
@@ -207,7 +285,7 @@ def auto_migrate_database():
     logger.info("开始数据库自动迁移检查")
     logger.info("=" * 60)
 
-    from models import Account, FilterRule, Downloader, SystemSettings, DownloadHistory
+    from models import Account, FilterRule, Downloader, SystemSettings, DownloadHistory, AuthSession
 
     # 定义需要检查的模型（按依赖顺序）
     models = [
@@ -215,7 +293,8 @@ def auto_migrate_database():
         Downloader,
         FilterRule,
         SystemSettings,
-        DownloadHistory
+        DownloadHistory,
+        AuthSession,
     ]
 
     total_stats = {"created": 0, "added": 0, "skipped": 0, "failed": 0}
@@ -230,6 +309,16 @@ def auto_migrate_database():
             backfill_filter_rule_sort_order()
         except Exception as e:
             logger.warning(f"填充规则排序失败: {e}")
+
+        try:
+            ensure_download_history_unique_index()
+        except Exception as e:
+            logger.warning(f"下载历史唯一索引处理失败: {e}")
+
+        try:
+            ensure_single_admin_index()
+        except Exception as e:
+            logger.warning(f"单管理员唯一索引处理失败: {e}")
 
         logger.info("=" * 60)
         logger.info("数据库迁移检查完成")

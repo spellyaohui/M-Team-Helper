@@ -1,3 +1,4 @@
+import asyncio
 import os
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -9,12 +10,16 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from config import settings
+from config import settings, get_cors_origins
+from utils.runtime_secrets import validate_runtime_secrets
 from database import init_db
 from routers import accounts, downloaders, torrents, rules, history
 from routers.auth import router as auth_router
 from services.scheduler import start_scheduler, stop_scheduler
 from utils.logger import LoggerManager, app_logger
+from utils.cache import cache_cleanup_task
+from utils.mteam_http import close_mteam_http_client
+from middleware.auth_middleware import AuthMiddleware
 
 # 初始化日志系统
 LoggerManager.init(level="INFO")
@@ -49,30 +54,46 @@ async def lifespan(app: FastAPI):
     # 启动时执行
     app_logger.info("M-Team Helper 服务启动")
 
+    secret_errors = validate_runtime_secrets(
+        settings.HOST,
+        settings.MTEAM_INIT_TOKEN,
+        settings.MTEAM_SECRET_KEY,
+    )
+    if secret_errors:
+        message = "拒绝启动：" + "；".join(secret_errors)
+        app_logger.error(message)
+        raise RuntimeError(message)
+
     # 1. 初始化数据库连接并自动执行迁移
     init_db()
 
     # 2. 启动调度器
     start_scheduler()
+    cleanup_task = asyncio.create_task(cache_cleanup_task())
 
     yield  # 应用运行中
 
     # 关闭时执行
     app_logger.info("M-Team Helper 服务关闭")
+    cleanup_task.cancel()
     stop_scheduler()
+    await close_mteam_http_client()
 
 
 app = FastAPI(
     title=settings.APP_NAME,
     description="M-Team PT 助手 API",
-    version="1.0.0",
-    lifespan=lifespan
+    version="2.0.9",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
-# CORS 配置（必须在最外层，最先添加）
+_cors_origins = get_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins if _cors_origins else ["http://localhost:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -80,6 +101,9 @@ app.add_middleware(
 
 # 添加 Gzip 压缩中间件（提升 API 响应性能）
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+# 业务 API 鉴权（OPTIONS 与 /auth、/health、静态资源不校验）
+app.add_middleware(AuthMiddleware)
 
 # 添加 SPA 中间件
 app.add_middleware(SPAMiddleware)
@@ -127,4 +151,4 @@ if FRONTEND_DIR.exists():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host=settings.HOST, port=settings.PORT)

@@ -25,6 +25,10 @@ mteam-helper/frontend/node_modules/
 .env
 .env.*
 
-# Logs
+# Desktop / private
+mteam-helper-desktop/dist/
+mteam-helper-desktop/backend-dist/
+mteam-helper-Mobile/
+
 *.log
 logs/

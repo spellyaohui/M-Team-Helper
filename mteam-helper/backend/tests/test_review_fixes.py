@@ -1,0 +1,739 @@
+"""审核回归：误删保护、停用下载器、旧口令登录、占位密钥。"""
+import asyncio
+import hashlib
+from datetime import datetime
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from database import Base, SessionLocal, init_db
+from models import Account, DownloadHistory, Downloader, FilterRule
+
+
+def _factory():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(bind=engine)
+
+
+def _downloader(db, active=True, kind="transmission"):
+    row = Downloader(
+        name=f"dl-{uuid4().hex[:6]}",
+        type=kind,
+        host="127.0.0.1",
+        port=8080,
+        is_active=active,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def _history(db, downloader, info_hash="abc"):
+    row = DownloadHistory(
+        torrent_id=f"t-{uuid4().hex[:8]}",
+        torrent_name="demo",
+        torrent_size=1,
+        status="downloading",
+        info_hash=info_hash,
+        downloader_id=downloader.id,
+        discount_end_time=datetime(2020, 1, 1),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_tr_batch_includes_completed_flag(monkeypatch):
+    from services.downloader import _sync_get_tr_all_torrents, torrent_is_completed
+
+    class Torrent:
+        hashString = "ABC"
+        name = "movie"
+        total_size = 10
+        date_added = None
+        ratio = 1
+        status = "seeding"
+        progress = 100
+        downloaded_ever = 10
+        uploaded_ever = 1
+
+    class Client:
+        def get_torrents(self):
+            return [Torrent()]
+
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: Client())
+    rows = _sync_get_tr_all_torrents(SimpleNamespace())
+    assert rows[0]["is_completed"] is True
+    assert torrent_is_completed({"progress": 100}) is True
+    assert torrent_is_completed({"is_completed": False, "progress": 100}) is True
+    assert torrent_is_completed({"progress": 99, "is_completed": False}) is False
+
+
+def test_precise_delete_keeps_completed_torrent_without_flag(monkeypatch):
+    from services.scheduler import execute_precise_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db)
+    history = _history(db, downloader)
+    deleted = []
+
+    async def info(*_args, **_kwargs):
+        return {"hash": "abc", "progress": 100, "tags": []}
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(execute_precise_delete(history.id, "demo", "abc"))
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "completed"
+    db.close()
+
+
+def test_precise_delete_query_failure_does_not_mark_deleted(monkeypatch):
+    from services.scheduler import execute_precise_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    history = _history(db, downloader)
+
+    def boom(*_args, **_kwargs):
+        raise TimeoutError("qb timeout")
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.downloader.lookup_torrent", boom)
+    asyncio.run(execute_precise_delete(history.id, "demo", "abc"))
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_precise_delete_rechecks_before_removing_files(monkeypatch):
+    from services.scheduler import execute_precise_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    history = _history(db, downloader)
+    deleted = []
+    calls = {"n": 0}
+
+    async def info(_downloader, info_hash, fresh=False):
+        assert fresh is True
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"hash": info_hash, "progress": 99, "is_completed": False, "tags": []}
+        return {"hash": info_hash, "progress": 100, "tags": []}
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(execute_precise_delete(history.id, "demo", "abc"))
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "completed"
+    db.close()
+
+
+def test_precise_delete_skips_inactive_downloader(monkeypatch):
+    from services.scheduler import execute_precise_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=False)
+    history = _history(db, downloader)
+    called = []
+
+    async def info(*_args, **_kwargs):
+        called.append(True)
+        return {"hash": "abc", "progress": 10, "is_completed": False, "tags": []}
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    asyncio.run(execute_precise_delete(history.id, "demo", "abc"))
+    assert called == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_expired_check_does_not_delete_completed_transmission_torrent(monkeypatch):
+    from services.scheduler import check_expired_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db)
+    history = _history(db, downloader, info_hash="AbC")
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        assert fresh is True
+        return [{"hash": "AbC", "progress": 100, "tags": []}]
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_expired_torrents())
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "completed"
+    db.close()
+
+
+def test_expired_check_skips_inactive_downloader(monkeypatch):
+    from services.scheduler import check_expired_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=False)
+    history = _history(db, downloader)
+    called = []
+
+    async def listing(*_args, **_kwargs):
+        called.append(True)
+        return []
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    asyncio.run(check_expired_torrents())
+    assert called == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_favorite_rule_skips_inactive_downloader(monkeypatch):
+    from services.scheduler import process_favorite_rule
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=False)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    rule = FilterRule(
+        account_id=account.id,
+        name="收藏",
+        downloader_id=downloader.id,
+        rule_type="favorite",
+        mode="normal",
+    )
+    called = []
+
+    class API:
+        def __init__(self, _key):
+            called.append("init")
+
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    asyncio.run(process_favorite_rule(rule, account, db))
+    assert called == []
+    db.close()
+
+
+def test_auto_download_skips_inactive_downloader(monkeypatch):
+    from services.scheduler import auto_download_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=False)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    db.add(FilterRule(
+        account_id=account.id,
+        name="普通",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+    ))
+    db.commit()
+    called = []
+
+    class API:
+        def __init__(self, _key):
+            called.append("init")
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    asyncio.run(auto_download_torrents())
+    assert called == []
+    db.close()
+
+
+def test_legacy_short_password_can_login_and_upgrade():
+    from routers.auth import LoginRequest, User, login
+    from utils.login_limiter import login_limiter
+
+    init_db()
+    username = f"legacy-{uuid4().hex[:8]}"
+    password = "abc123"
+    db = SessionLocal()
+    db.add(User(
+        username=username,
+        password_hash=hashlib.sha256(password.encode()).hexdigest(),
+        is_admin=True,
+    ))
+    db.commit()
+    login_limiter.reset("127.0.0.1", username)
+    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    result = asyncio.run(login(LoginRequest(username=username, password=password), request, db))
+    assert result.success is True
+    stored = db.query(User).filter(User.username == username).one()
+    assert stored.password_hash.startswith("$argon2")
+    db.close()
+
+
+def test_expired_recheck_honors_removed_tag(monkeypatch):
+    from services.scheduler import check_expired_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    rule = FilterRule(name="保种", mode="normal", tags=["keep"])
+    db.add(rule)
+    db.commit()
+    history = _history(db, downloader)
+    history.rule_id = rule.id
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [{"hash": "abc", "progress": 10, "is_completed": False, "tags": ["keep"]}]
+
+    async def info(_downloader, _info_hash, fresh=False):
+        return {"hash": "abc", "progress": 10, "is_completed": False, "tags": []}
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_expired_torrents())
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_precise_delete_honors_tag_protection(monkeypatch):
+    from services.scheduler import execute_precise_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    rule = FilterRule(name="保种", mode="normal", tags=["keep"])
+    db.add(rule)
+    db.commit()
+    history = _history(db, downloader)
+    history.rule_id = rule.id
+    db.commit()
+    deleted = []
+
+    async def info(_downloader, info_hash, fresh=False):
+        return {"hash": info_hash, "progress": 10, "is_completed": False, "tags": []}
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(execute_precise_delete(history.id, "demo", "abc"))
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_expired_delete_stops_when_downloader_disabled_mid_task(monkeypatch):
+    from services.scheduler import check_expired_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    history = _history(db, downloader)
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [{"hash": "abc", "progress": 10, "is_completed": False, "tags": []}]
+
+    async def info(_downloader, info_hash, fresh=False):
+        other = factory()
+        row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+        row.is_active = False
+        other.commit()
+        other.close()
+        return {"hash": info_hash, "progress": 10, "is_completed": False, "tags": []}
+
+    async def remove(*_args, **_kwargs):
+        deleted.append(True)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", info)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_expired_torrents())
+    assert deleted == []
+    status = factory().query(DownloadHistory).filter(DownloadHistory.id == history.id).one().status
+    assert status == "downloading"
+    db.close()
+
+
+def test_auto_download_disabled_mid_task_does_not_write_history(monkeypatch):
+    from services.scheduler import auto_download_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    db.add(FilterRule(
+        account_id=account.id,
+        name="普通",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+    ))
+    db.commit()
+    pushed = []
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            other = factory()
+            row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+            row.is_active = False
+            other.commit()
+            other.close()
+            return {
+                "success": True,
+                "data": {"data": [{"id": "99", "name": "movie", "size": 1}], "total": 1},
+            }
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(*_args, **_kwargs):
+        pushed.append(True)
+        return "abc"
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    asyncio.run(auto_download_torrents())
+    assert pushed == []
+    assert factory().query(DownloadHistory).count() == 0
+    db.close()
+
+
+def test_connection_identity_includes_downloader_type():
+    from types import SimpleNamespace
+    from services.qb_pool import connection_identity
+
+    common = dict(use_ssl=False, host="127.0.0.1", port=8080, username="u", password="p")
+    qb = SimpleNamespace(type="qbittorrent", **common)
+    tr = SimpleNamespace(type="transmission", **common)
+    assert connection_identity(qb) != connection_identity(tr)
+
+
+def test_auto_download_rejects_connection_changed_mid_task(monkeypatch):
+    from services.scheduler import auto_download_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    db.add(FilterRule(
+        account_id=account.id,
+        name="普通",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+    ))
+    db.commit()
+    pushed = []
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            other = factory()
+            row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+            row.host = "10.0.0.8"
+            other.commit()
+            other.close()
+            return {
+                "success": True,
+                "data": {"data": [{"id": "99", "name": "movie", "size": 1}], "total": 1},
+            }
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(*_args, **_kwargs):
+        pushed.append(True)
+        return "abc"
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    asyncio.run(auto_download_torrents())
+    assert pushed == []
+    assert factory().query(DownloadHistory).count() == 0
+    db.close()
+
+
+def _two_torrent_push_after_commit(monkeypatch, *, favorite):
+    """第一颗推送并提交历史后改地址，第二颗必须停在原来的连接身份上。"""
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, active=True)
+    account = Account(username=f"acc-{uuid4().hex[:6]}", api_key="token")
+    db.add(account)
+    db.commit()
+    rule = FilterRule(
+        account_id=account.id,
+        name="两颗",
+        downloader_id=downloader.id,
+        is_enabled=True,
+        mode="normal",
+        rule_type="favorite" if favorite else "normal",
+        monitor_favorites=favorite,
+    )
+    db.add(rule)
+    db.commit()
+    db.refresh(rule)
+    db.refresh(account)
+    pushed = []
+    items = [
+        {"id": "1", "name": "one", "size": 1, "is_free": True},
+        {"id": "2", "name": "two", "size": 1, "is_free": True},
+    ]
+
+    class API:
+        def __init__(self, _key):
+            pass
+
+        async def search_torrents(self, **_kwargs):
+            return {"success": True, "data": {"data": items, "total": 2}}
+
+        async def get_favorites(self, **_kwargs):
+            return {"success": True, "data": {"data": items}}
+
+        async def query_tracker_history(self, _ids):
+            return {"success": True, "data": {"historyMap": {}}}
+
+        async def download_torrent(self, _torrent_id):
+            return b"d"
+
+    async def add(target, *_args, **_kwargs):
+        pushed.append(target.host)
+        if len(pushed) == 1:
+            other = factory()
+            row = other.query(Downloader).filter(Downloader.id == downloader.id).one()
+            row.host = "10.0.0.8"
+            other.commit()
+            other.close()
+        return f"hash-{len(pushed)}"
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.is_task_allowed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler.MTeamAPI", API)
+    monkeypatch.setattr("services.scheduler.parse_torrent", lambda item: item)
+    monkeypatch.setattr("services.scheduler.match_torrent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr("services.scheduler._write_torrent_file", lambda *_args, **_kwargs: "unused.torrent")
+    monkeypatch.setattr("services.scheduler.discard_torrent_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("services.scheduler.add_torrent", add)
+    if favorite:
+        from services.scheduler import process_favorite_rule
+        asyncio.run(process_favorite_rule(rule, account, db))
+    else:
+        from services.scheduler import auto_download_torrents
+        asyncio.run(auto_download_torrents())
+    assert pushed == ["127.0.0.1"]
+    assert factory().query(DownloadHistory).count() == 1
+    db.close()
+
+
+def test_auto_download_second_torrent_keeps_frozen_identity(monkeypatch):
+    _two_torrent_push_after_commit(monkeypatch, favorite=False)
+
+
+def test_favorite_second_torrent_keeps_frozen_identity(monkeypatch):
+    _two_torrent_push_after_commit(monkeypatch, favorite=True)
+
+
+def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_dynamic_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enable_dynamic_delete": True,
+            "downloader_id": downloader.id,
+            "max_capacity_gb": 1,
+            "min_capacity_gb": 0,
+            "delete_strategy": "oldest_first",
+            "check_tags": False,
+        }),
+    ))
+    db.commit()
+    deleted = []
+    checks = {"n": 0}
+
+    def still(_downloader):
+        checks["n"] += 1
+        return checks["n"] == 1
+
+    async def disk(_downloader, fresh=False):
+        return {"used_space_gb": 10, "free_space_gb": 1}
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 1, "ratio": 1, "tags": []},
+            {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
+        ]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_disk_space_info", disk)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.downloader.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
+    asyncio.run(check_dynamic_delete())
+    assert deleted == ["a"]
+    db.close()
+
+
+def test_unregistered_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_unregistered_torrents
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({"auto_delete_unregistered": True}),
+    ))
+    db.commit()
+    deleted = []
+    checks = {"n": 0}
+
+    def still(_downloader):
+        checks["n"] += 1
+        return checks["n"] == 1
+
+    async def listing(_downloader, fresh=False):
+        return [
+            {"hash": "a", "name": "one"},
+            {"hash": "b", "name": "two"},
+        ]
+
+    async def flags(_downloader, hashes):
+        return {item: True for item in hashes}
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append(info_hash)
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.check_torrents_unregistered", flags)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    monkeypatch.setattr("services.scheduler.downloader_still_accepts_automation", still)
+    asyncio.run(check_unregistered_torrents())
+    assert deleted == ["a"]
+    db.close()
+
+
+def test_placeholder_secrets_rejected():
+    from utils.runtime_secrets import validate_runtime_secrets
+
+    public = validate_runtime_secrets(
+        host="0.0.0.0",
+        init_token="请替换为足够长的随机串",
+        secret_key="请替换为足够长的随机串",
+    )
+    assert any("MTEAM_INIT_TOKEN" in item for item in public)
+    assert any("MTEAM_SECRET_KEY" in item for item in public)
+    assert validate_runtime_secrets(host="127.0.0.1", init_token="", secret_key="") == []
+    local = validate_runtime_secrets(
+        host="127.0.0.1",
+        init_token="",
+        secret_key="请替换为足够长的随机串",
+    )
+    assert any("MTEAM_SECRET_KEY" in item for item in local)
+
+
+def test_secret_box_rejects_placeholder(monkeypatch):
+    import utils.secret_box as box
+
+    monkeypatch.setenv("MTEAM_SECRET_KEY", "请替换为足够长的随机串")
+    box._fernet = None
+    try:
+        with pytest.raises(RuntimeError):
+            box.get_fernet()
+    finally:
+        box._fernet = None

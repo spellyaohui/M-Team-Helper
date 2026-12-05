@@ -86,6 +86,28 @@ class SimpleCache:
 # 全局缓存实例
 cache = SimpleCache()
 
+def _is_db_session(value: Any) -> bool:
+    """依赖注入的 Session 不能进入缓存键，否则每次请求都是新键。"""
+    if value is None:
+        return False
+    module = type(value).__module__ or ""
+    return type(value).__name__ == "Session" and module.startswith("sqlalchemy")
+
+
+def _stable_cache_key(func, args, kwargs) -> str:
+    parts = [func.__name__]
+    for arg in args:
+        if _is_db_session(arg):
+            continue
+        parts.append(repr(arg))
+    for key in sorted(kwargs):
+        value = kwargs[key]
+        if key == "db" or _is_db_session(value):
+            continue
+        parts.append(f"{key}={value!r}")
+    return "|".join(parts)
+
+
 def cached(ttl: int = 300, key_func: Optional[Callable] = None):
     """缓存装饰器
     
@@ -100,9 +122,7 @@ def cached(ttl: int = 300, key_func: Optional[Callable] = None):
             if key_func:
                 cache_key = key_func(*args, **kwargs)
             else:
-                # 默认使用函数名和参数生成键
-                args_str = str(args) + str(sorted(kwargs.items()))
-                cache_key = f"{func.__name__}:{hash(args_str)}"
+                cache_key = _stable_cache_key(func, args, kwargs)
             
             # 尝试从缓存获取
             cached_result = cache.get(cache_key)
@@ -121,8 +141,7 @@ def cached(ttl: int = 300, key_func: Optional[Callable] = None):
             if key_func:
                 cache_key = key_func(*args, **kwargs)
             else:
-                args_str = str(args) + str(sorted(kwargs.items()))
-                cache_key = f"{func.__name__}:{hash(args_str)}"
+                cache_key = _stable_cache_key(func, args, kwargs)
             
             # 尝试从缓存获取
             cached_result = cache.get(cache_key)

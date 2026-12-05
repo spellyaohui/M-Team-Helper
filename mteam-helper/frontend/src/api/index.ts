@@ -24,6 +24,13 @@ const api = axios.create({
   timeout: 30000,
 });
 
+let unauthorizedHandler: (() => void) | null = null;
+
+/** 由 App 注册：401 时清会话并提示，不再整页刷新 */
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
 // 请求拦截器：添加 token
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
@@ -33,14 +40,19 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// 响应拦截器：处理 401
+const AUTH_NO_EXPIRE_PATHS = ['/auth/login', '/auth/register', '/auth/check-init'];
+
+// 响应拦截器：处理 401（不 reload，回到登录态）
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    const status = error.response?.status;
+    const url = String(error.config?.url || '');
+    const skipExpire = AUTH_NO_EXPIRE_PATHS.some((p) => url.includes(p));
+    if (status === 401 && !skipExpire) {
       localStorage.removeItem('token');
       localStorage.removeItem('username');
-      window.location.reload();
+      unauthorizedHandler?.();
     }
     return Promise.reject(error);
   }
@@ -49,9 +61,10 @@ api.interceptors.response.use(
 // 认证相关
 export const authApi = {
   login: (data: { username: string; password: string }) => api.post('/auth/login', data),
-  register: (data: { username: string; password: string }) => api.post('/auth/register', data),
-  logout: (token: string) => api.post('/auth/logout', { token }),
-  verify: (token: string) => api.get(`/auth/verify?token=${token}`),
+  register: (data: { username: string; password: string; init_token?: string }) =>
+    api.post('/auth/register', data),
+  logout: () => api.post('/auth/logout'),
+  verify: () => api.get('/auth/verify'),
   checkInit: () => api.get('/auth/check-init'),
 };
 
@@ -111,6 +124,7 @@ export const ruleApi = {
 export const downloaderApi = {
   list: () => api.get('/downloaders/'),
   create: (data: any) => api.post('/downloaders/', data),
+  update: (id: number, data: any) => api.put(`/downloaders/${id}`, data),
   test: (id: number) => api.post(`/downloaders/${id}/test`),
   delete: (id: number) => api.delete(`/downloaders/${id}`),
   getTags: (id: number) => api.get(`/downloaders/${id}/tags`),
