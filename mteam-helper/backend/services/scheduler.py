@@ -86,19 +86,22 @@ def take_automation_downloader(downloader_id, original_identity=None):
         probe.close()
 
 
-async def disk_free_blocks_push(downloader, config) -> bool:
-    """磁盘剩余低于下限时不推送。0 表示关闭。查不到剩余也跳过，避免把盘写满。"""
+async def disk_free_blocks_push(downloader, config, save_path=None) -> bool:
+    """磁盘剩余低于下限时不推送。0 表示关闭。查不到目标路径的剩余也跳过。"""
     floor = float((config or {}).get("min_free_space_gb") or 0)
     if floor <= 0 or downloader is None:
         return False
     try:
-        info = await get_disk_space_info(downloader, fresh=True)
+        info = await get_disk_space_info(downloader, fresh=True, save_path=save_path)
     except Exception as exc:
         logger.warning("读取磁盘剩余失败，跳过推送: %s", exc)
         return True
+    if info and info.get("path_unsupported"):
+        logger.info("无法确认保存路径 %s 的剩余空间，跳过推送", save_path)
+        return True
     free = None if not info else info.get("free_space_gb")
     if free is None:
-        logger.info("磁盘剩余未知，跳过推送")
+        logger.info("保存路径 %s 的磁盘剩余未知，跳过推送", save_path or "默认目录")
         return True
     if float(free) < floor:
         logger.info("磁盘剩余 %.2f GB，低于下限 %s GB，跳过推送", float(free), floor)
@@ -424,7 +427,7 @@ async def process_favorite_rule(rule: FilterRule, account: Account, db: Session)
                 continue
 
             if downloader:
-                if await disk_free_blocks_push(downloader, push_policy):
+                if await disk_free_blocks_push(downloader, push_policy, rule.save_path):
                     discard_torrent_file(torrent_path)
                     continue
                 info_hash = await add_torrent(
@@ -794,7 +797,7 @@ async def auto_download_torrents():
                             continue
 
                         if downloader:
-                            if await disk_free_blocks_push(downloader, push_policy):
+                            if await disk_free_blocks_push(downloader, push_policy, rule.save_path):
                                 discard_torrent_file(torrent_path)
                                 pushed_count_this_run -= 1
                                 continue
@@ -1162,12 +1165,23 @@ async def check_dynamic_delete():
             
             # 执行删种
             delete_strategy = auto_delete_config.get("delete_strategy", "oldest_first")
+            async def confirm_not_kept(torrent):
+                latest = await get_torrent_info_with_tags(downloader, torrent["hash"], fresh=True)
+                if not latest:
+                    logger.info(f" 容量删除前没有读到种子，跳过 {torrent.get('name')}")
+                    return False
+                if torrent_has_keep_tag(latest, keep_tags):
+                    logger.info(f" 容量删除前命中保留标签，跳过 {torrent.get('name')}")
+                    return False
+                return True
+
             deleted_hashes = await delete_torrents_by_free_space(
                 downloader,
                 filtered_torrents,
                 need_to_free_gb,
                 delete_strategy,
                 allow_delete=lambda: downloader_still_accepts_automation(downloader),
+                confirm_delete=confirm_not_kept,
             )
             
             # 更新下载历史状态
@@ -1245,6 +1259,16 @@ async def check_unregistered_torrents():
                         if is_unregistered:
                             if torrent_has_keep_tag(torrent, keep_tags):
                                 logger.info(f"命中保留标签，跳过未注册种子: {torrent['name']}")
+                                continue
+                            try:
+                                latest = await get_torrent_info_with_tags(
+                                    downloader, torrent.get("hash"), fresh=True
+                                )
+                            except Exception as exc:
+                                logger.warning(f"未注册删除前复核失败，跳过 {torrent.get('name')}: {exc}")
+                                continue
+                            if not latest or torrent_has_keep_tag(latest, keep_tags):
+                                logger.info(f"未注册删除前复核未通过，跳过 {torrent.get('name')}")
                                 continue
                             if not downloader_still_accepts_automation(downloader):
                                 logger.info(f"下载器已停用或连接已变更，停止删除未注册种子: {downloader.name}")

@@ -77,12 +77,13 @@ def seed_goal_reason(torrent, config: dict, now_ts: float) -> Optional[str]:
     inactive_hours = float(config.get("seed_goal_inactive_hours") or 0)
 
     if hours > 0:
-        seeded = float(torrent.get("seeding_time") or 0) / 3600
-        if seeded <= 0:
-            completion = float(torrent.get("completion_on") or 0)
-            if completion > 0:
-                seeded = max(0.0, now_ts - completion) / 3600
-        checks.append((seeded >= hours, f"做种 {seeded:.1f} 小时，达到 {hours:g} 小时"))
+        # 只用下载器给出的实际做种秒数。暂停期间流逝的时间不算做种，缺失时不达标。
+        raw_seeded = torrent.get("seeding_time")
+        if raw_seeded is None:
+            checks.append((False, "没有做种时长"))
+        else:
+            seeded = float(raw_seeded or 0) / 3600
+            checks.append((seeded >= hours, f"做种 {seeded:.1f} 小时，达到 {hours:g} 小时"))
 
     if ratio_goal > 0:
         current = float(torrent.get("ratio") or 0)

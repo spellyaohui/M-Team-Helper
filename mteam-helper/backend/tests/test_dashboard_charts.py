@@ -85,3 +85,13 @@ def test_seed_goal_reason_respects_any_all_and_activity():
     assert seed_goal_reason(inactive, config, now)
     assert seed_goal_reason({**inactive, "upspeed": 20}, config, now) is None
     assert seed_goal_reason({**inactive, "last_activity": 0}, config, now) is None
+    paused = {**base, "seeding_time": 0, "completion_on": now - 48 * 3600, "ratio": 0}
+    hours_only = {
+        "enable_seed_goal_delete": True,
+        "seed_goal_match": "any",
+        "seed_goal_hours": 24,
+        "seed_goal_ratio": 0,
+        "seed_goal_inactive_hours": 0,
+    }
+    assert seed_goal_reason(paused, hours_only, now) is None
+    assert seed_goal_reason({**paused, "seeding_time": None}, hours_only, now) is None
