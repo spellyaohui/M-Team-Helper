@@ -20,7 +20,7 @@ import {
 import zhCN from 'antd/locale/zh_CN';
 import LoginPage from './pages/LoginPage';
 import { authApi, setUnauthorizedHandler } from './api';
-import { lightTheme, darkTheme } from './theme';
+import { appTheme } from './theme';
 import { useTheme } from './context/ThemeContext';
 import './App.css';
 
@@ -136,7 +136,7 @@ const MainLayout = ({
         width={240}
         theme={isDarkMode ? 'dark' : 'light'}
         style={{
-          boxShadow: isDarkMode ? '2px 0 8px 0 rgba(0,0,0,0.2)' : '2px 0 8px 0 rgba(29,35,41,.05)',
+          boxShadow: token.boxShadow,
           zIndex: 20
         }}
       >
@@ -145,14 +145,14 @@ const MainLayout = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          borderBottom: isDarkMode ? '1px solid rgba(255,255,255,0.1)' : '1px solid rgba(0,0,0,0.06)',
+          borderBottom: `1px solid ${token.colorSplit}`,
           margin: '0 16px 16px 16px'
         }}>
           <span className="logo-icon" style={{ fontSize: 24, marginRight: collapsed ? 0 : 8 }}>🚀</span>
           {!collapsed && <span className="logo-text" style={{
             fontSize: 18,
             fontWeight: 600,
-            color: isDarkMode ? '#fff' : '#1f2937'
+            color: token.colorText
           }}>M-Team Helper</span>}
         </div>
         <Menu
@@ -172,7 +172,7 @@ const MainLayout = ({
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          boxShadow: isDarkMode ? '0 1px 2px rgba(255,255,255,0.05)' : '0 1px 2px rgba(0,0,0,0.03)',
+          boxShadow: token.boxShadow,
           zIndex: 10,
           height: 64,
           flexShrink: 0,
@@ -247,7 +247,7 @@ function App() {
   const [loading, setLoading] = useState(true);
 
   const { isDarkMode } = useTheme();
-  const currentTheme = isDarkMode ? darkTheme : lightTheme;
+  const currentTheme = appTheme(isDarkMode);
 
   useEffect(() => {
     const token = localStorage.getItem('token');
@@ -293,7 +293,7 @@ function App() {
         />
         {loading ? (
           <div className="loading-container" style={{
-            background: isDarkMode ? '#1f2937' : '#f3f4f6',
+            background: 'var(--ant-color-bg-layout)',
             height: '100vh',
             display: 'flex',
             justifyContent: 'center',

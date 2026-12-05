@@ -4,70 +4,49 @@
   box-sizing: border-box;
 }
 
-html, body {
+html {
+  height: 100%;
+  color-scheme: light;
+  accent-color: var(--ant-color-primary);
+  background: var(--ant-color-bg-layout, canvas);
+  color: var(--ant-color-text, canvastext);
+  scrollbar-color: var(--ant-color-fill) transparent;
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+body,
+#root {
   height: 100%;
   margin: 0;
   padding: 0;
   overflow: hidden;
+  background: transparent;
+  color: inherit;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* 亮色模式默认值 */
-body {
-  background: #f3f4f6;
-  color: #1f2937;
-}
-
-/* 暗色模式适配 */
-@media (prefers-color-scheme: dark) {
-  body {
-    background: #0a0a0a;
-    color: #ffffff;
-  }
-}
-
-#root {
-  min-height: 100vh;
-  height: 100%;
-}
-
-/* 滚动条美化 */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.2);
-  border-radius: 4px;
-}
-
-@media (prefers-color-scheme: dark) {
-  ::-webkit-scrollbar-track {
-    background: #1f1f1f;
-  }
-  
-  ::-webkit-scrollbar-thumb {
-    background: #404040;
-  }
-  
-  ::-webkit-scrollbar-thumb:hover {
-    background: #555555;
-  }
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.3);
-}
-
-/* 选中文本颜色 */
 ::selection {
-  background: rgba(59, 130, 246, 0.4); /* Tailwind Blue 500 with opacity */
+  background: color-mix(in srgb, var(--ant-color-primary) 35%, transparent);
   color: inherit;
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--ant-color-fill);
+    border-radius: 4px;
+  }
 }

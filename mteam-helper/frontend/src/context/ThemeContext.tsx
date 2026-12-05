@@ -28,7 +28,10 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         dark = mode === 'dark';
       }
       setIsDarkMode(dark);
-      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      const root = document.documentElement;
+      root.setAttribute('data-theme', dark ? 'dark' : 'light');
+      root.style.colorScheme = dark ? 'dark' : 'light';
+      root.classList.add('mteam');
     };
 
     updateTheme();
@@ -37,7 +40,9 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
       const handleChange = (e: MediaQueryListEvent) => {
         setIsDarkMode(e.matches);
-        document.documentElement.setAttribute('data-theme', e.matches ? 'dark' : 'light');
+        const root = document.documentElement;
+        root.setAttribute('data-theme', e.matches ? 'dark' : 'light');
+        root.style.colorScheme = e.matches ? 'dark' : 'light';
       };
 
       mediaQuery.addEventListener('change', handleChange);

@@ -5,6 +5,7 @@
 """
 from typing import Optional, List, Dict, Any
 import asyncio
+import time
 from transmission_rpc import Client as TransmissionClient
 
 from utils.logger import downloader_logger as logger
@@ -632,15 +633,24 @@ async def get_torrent_info_with_tags(downloader, info_hash: str, fresh: bool = F
 
 
 def _sync_get_tr_disk_space_info(downloader) -> Optional[Dict[str, Any]]:
-    """同步获取 Transmission 磁盘空间信息"""
+    """同步获取 Transmission 磁盘空间信息。剩余空间走 free-space，不用已废弃的会话字段。"""
     client = _get_tr_client(downloader)
     session = client.get_session()
     
     disk_info = {}
-    if hasattr(session, 'download_dir'):
-        disk_info["download_dir"] = session.download_dir
+    download_dir = getattr(session, "download_dir", None)
+    if download_dir:
+        disk_info["download_dir"] = download_dir
+        try:
+            free_bytes = client.free_space(download_dir)
+        except Exception as exc:
+            logger.info(f"[Downloader] Transmission 剩余空间读取失败: {exc}")
+            free_bytes = None
+        if free_bytes is not None:
+            disk_info["free_space_bytes"] = int(free_bytes)
+            disk_info["free_space_gb"] = round(int(free_bytes) / (1024 ** 3), 2)
     
-    return disk_info
+    return disk_info or None
 
 
 def _sync_get_qb_disk_space_info(downloader, fresh: bool = False) -> Optional[Dict[str, Any]]:
@@ -683,6 +693,12 @@ def _sync_get_tr_all_torrents(downloader) -> List[Dict[str, Any]]:
     
     result = []
     for t in torrents:
+        date_done = getattr(t, "date_done", None)
+        completion_on = int(date_done.timestamp()) if date_done else 0
+        activity = getattr(t, "activity_date", None)
+        last_activity = int(activity.timestamp()) if activity else 0
+        completed = t.progress >= 100
+        seeding_time = max(0, int(time.time()) - completion_on) if completed and completion_on else 0
         result.append({
             "hash": t.hashString,
             "name": t.name,
@@ -694,7 +710,12 @@ def _sync_get_tr_all_torrents(downloader) -> List[Dict[str, Any]]:
             "downloaded": t.downloaded_ever,
             "uploaded": t.uploaded_ever,
             "tags": [],  # Transmission 不支持标签
-            "is_completed": t.progress >= 100,
+            "is_completed": completed,
+            "completion_on": completion_on,
+            "last_activity": last_activity,
+            "seeding_time": seeding_time,
+            "upspeed": int(getattr(t, "rate_upload", 0) or 0),
+            "dlspeed": int(getattr(t, "rate_download", 0) or 0),
         })
     return result
 
