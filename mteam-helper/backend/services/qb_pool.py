@@ -371,19 +371,25 @@ def get_qb_snapshot(downloader, max_age: float = SNAPSHOT_TTL_SECONDS, force: bo
         return payload
 
 
-def lookup_torrent_live(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
-    """按哈希读一颗种子。复用登录会话，不拉全量列表，也不读服务器统计。"""
+def qb_torrent_from_client(client, info_hash: str) -> Optional[Dict[str, Any]]:
+    """用调用方已经拿到的客户端读一颗种子。
+
+    不再进入 qb_call。删种复核已经持有这把操作锁，这里再抢一次会死锁。
+    """
     wanted = (info_hash or "").lower()
     if not wanted:
         return None
-
-    def run(client):
-        return list(client.torrents_info(torrent_hashes=info_hash) or [])
-
-    for item in qb_call(downloader, run):
+    for item in list(client.torrents_info(torrent_hashes=info_hash) or []):
         if (getattr(item, "hash", "") or "").lower() == wanted:
             return _torrent_dict(item)
     return None
+
+
+def lookup_torrent_live(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
+    """按哈希读一颗种子。复用登录会话，不拉全量列表，也不读服务器统计。"""
+    if not (info_hash or "").strip():
+        return None
+    return qb_call(downloader, lambda client: qb_torrent_from_client(client, info_hash))
 
 
 def lookup_torrent(downloader, info_hash: str, fresh: bool = False) -> Optional[Dict[str, Any]]:

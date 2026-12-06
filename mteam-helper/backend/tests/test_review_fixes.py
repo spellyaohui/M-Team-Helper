@@ -1900,7 +1900,7 @@ def test_queued_seed_goal_delete_uses_settings_at_send_time(monkeypatch):
             downloader,
             "goalhash",
             delete_files=True,
-            before_send=lambda: seed_goal_send_allowed(downloader, "goalhash", "normal"),
+            before_send=lambda client: seed_goal_send_allowed(downloader, "goalhash", "normal", client),
         ))
         for _ in range(200):
             if queued.is_set():
@@ -1937,8 +1937,252 @@ def test_seed_goal_send_still_deletes_when_latest_settings_match(monkeypatch):
         downloader,
         "goalhash",
         delete_files=True,
-        before_send=lambda: seed_goal_send_allowed(downloader, "goalhash", "normal"),
+        before_send=lambda client: seed_goal_send_allowed(downloader, "goalhash", "normal", client),
     ))
     assert result is True
     assert client.removed == [{"ids": ["goalhash"], "delete_data": True}]
+    db.close()
+
+
+def _prepare_goal_downloader(kind):
+    factory = _shared_factory()
+    db = factory()
+    downloader = _downloader(db, kind=kind)
+    _seed_goal_settings(db)
+    for field in ("type", "host", "port", "username", "password", "use_ssl", "id", "is_active"):
+        getattr(downloader, field, None)
+    return factory, db, downloader
+
+
+def _goal_before_send(downloader):
+    from services.scheduler import seed_goal_send_allowed
+
+    return lambda client: seed_goal_send_allowed(downloader, "goalhash", "normal", client)
+
+
+def test_manual_delete_ignores_seed_goal_settings(monkeypatch):
+    """手动删除不读做种达标设置，总开关关掉也照常发出删除。"""
+    from services.downloader import delete_torrent
+
+    factory = _shared_factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    _seed_goal_settings(db, enabled=False)
+    for field in ("type", "host", "port", "username", "password", "use_ssl", "id", "is_active"):
+        getattr(downloader, field, None)
+    client = _TrackedClient(_TrackedTorrent(ratio=3))
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _dl: client)
+    result = asyncio.run(delete_torrent(downloader, "goalhash", delete_files=True))
+    assert result is True
+    assert client.removed == [{"ids": ["goalhash"], "delete_data": True}]
+    db.close()
+
+
+def test_last_torrent_lookup_sees_settings_saved_during_the_read(monkeypatch):
+    """最后一次查种子期间关掉开关、加上保留标签或提高门槛，两种下载器都不发删除。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    cases = (
+        ("transmission", {}, lambda factory: _save_seed_goal_settings(factory, enabled=False)),
+        ("qbittorrent", {}, lambda factory: _save_seed_goal_settings(factory, enabled=False)),
+        (
+            "transmission",
+            {"labels": ["归档"]},
+            lambda factory: _save_seed_goal_settings(factory, keep_tags=["保留", "归档"]),
+        ),
+        (
+            "qbittorrent",
+            {"tags": "归档"},
+            lambda factory: _save_seed_goal_settings(factory, keep_tags=["保留", "归档"]),
+        ),
+        ("transmission", {}, lambda factory: _save_seed_goal_settings(factory, seed_goal_ratio=4)),
+        ("qbittorrent", {}, lambda factory: _save_seed_goal_settings(factory, seed_goal_ratio=4)),
+    )
+
+    for kind, torrent_kwargs, mutate in cases:
+        factory, db, downloader = _prepare_goal_downloader(kind)
+        monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+        if kind == "transmission":
+            client = _TrackedClient(_TrackedTorrent(ratio=3, **torrent_kwargs))
+
+            def get_torrents(ids=None, _client=client, _mutate=mutate, _factory=factory):
+                _mutate(_factory)
+                return [_client.torrent]
+
+            client.get_torrents = get_torrents
+            monkeypatch.setattr("services.downloader._get_tr_client", lambda _dl, _client=client: _client)
+            result = asyncio.run(delete_torrent(
+                downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+            ))
+            assert result is False
+            assert client.removed == []
+        else:
+            qb_pool.reset_for_tests()
+            deleted = []
+
+            class QbTorrent:
+                hash = "goalhash"
+                name = "goal"
+                size = 10
+                added_on = 1
+                ratio = 3
+                state = "uploading"
+                progress = 1
+                downloaded = 10
+                uploaded = 30
+                tags = torrent_kwargs.get("tags", "")
+                completion_on = 1
+                last_activity = 1
+                seeding_time = 0
+                upspeed = 0
+                dlspeed = 0
+
+            class QbClient:
+                def auth_log_in(self):
+                    return None
+
+                def torrents_info(self, torrent_hashes=None):
+                    mutate(factory)
+                    return [QbTorrent()]
+
+                def torrents_delete(self, torrent_hashes=None, delete_files=None):
+                    deleted.append({"hashes": torrent_hashes, "delete_files": delete_files})
+
+            monkeypatch.setattr(qb_pool, "_new_client", lambda _dl: QbClient())
+            result = asyncio.run(delete_torrent(
+                downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+            ))
+            assert result is False
+            assert deleted == []
+            qb_pool.reset_for_tests()
+        db.close()
+
+
+def test_transmission_client_init_uses_settings_saved_while_connecting(monkeypatch):
+    """Transmission 删除客户端还在初始化时关掉总开关，建连完成并查完种子后不再删除。"""
+    from services.downloader import delete_torrent
+
+    factory, db, downloader = _prepare_goal_downloader("transmission")
+    client = _TrackedClient(_TrackedTorrent(ratio=3))
+
+    def connect(_dl):
+        _save_seed_goal_settings(factory, enabled=False)
+        return client
+
+    monkeypatch.setattr("services.downloader._get_tr_client", connect)
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is False
+    assert client.removed == []
+    db.close()
+
+
+def test_qb_retry_rechecks_settings_before_the_second_delete(monkeypatch):
+    """qB 第一次删除因登录失效失败后，重新登录期间关掉开关，第二次不再发删除。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    class Forbidden403Error(Exception):
+        pass
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    qb_pool.reset_for_tests()
+    clients = []
+
+    class QbTorrent:
+        hash = "goalhash"
+        name = "goal"
+        size = 10
+        added_on = 1
+        ratio = 3
+        state = "uploading"
+        progress = 1
+        downloaded = 10
+        uploaded = 30
+        tags = ""
+        completion_on = 1
+        last_activity = 1
+        seeding_time = 0
+        upspeed = 0
+        dlspeed = 0
+
+    class QbClient:
+        def __init__(self):
+            self.deleted = []
+
+        def auth_log_in(self):
+            if len(clients) >= 2:
+                _save_seed_goal_settings(factory, enabled=False)
+
+        def torrents_info(self, torrent_hashes=None):
+            return [QbTorrent()]
+
+        def torrents_delete(self, torrent_hashes=None, delete_files=None):
+            self.deleted.append({"hashes": torrent_hashes, "delete_files": delete_files})
+            if len(clients) == 1:
+                raise Forbidden403Error("forbidden")
+
+    def new_client(_dl):
+        client = QbClient()
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(qb_pool, "_new_client", new_client)
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is False
+    assert clients[0].deleted == [{"hashes": "goalhash", "delete_files": True}]
+    assert clients[1].deleted == []
+    qb_pool.reset_for_tests()
+    db.close()
+
+
+def test_qb_seed_goal_send_still_deletes_when_latest_settings_match(monkeypatch):
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    qb_pool.reset_for_tests()
+    deleted = []
+
+    class QbTorrent:
+        hash = "goalhash"
+        name = "goal"
+        size = 10
+        added_on = 1
+        ratio = 3
+        state = "uploading"
+        progress = 1
+        downloaded = 10
+        uploaded = 30
+        tags = ""
+        completion_on = 1
+        last_activity = 1
+        seeding_time = 0
+        upspeed = 0
+        dlspeed = 0
+
+    class QbClient:
+        def auth_log_in(self):
+            return None
+
+        def torrents_info(self, torrent_hashes=None):
+            return [QbTorrent()]
+
+        def torrents_delete(self, torrent_hashes=None, delete_files=None):
+            deleted.append({"hashes": torrent_hashes, "delete_files": delete_files})
+
+    monkeypatch.setattr(qb_pool, "_new_client", lambda _dl: QbClient())
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is True
+    assert deleted == [{"hashes": "goalhash", "delete_files": True}]
+    qb_pool.reset_for_tests()
     db.close()

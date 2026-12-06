@@ -1407,14 +1407,18 @@ async def sync_download_status():
         db.close()
 
 
-def seed_goal_send_allowed(downloader, info_hash: str, rule_mode: str) -> bool:
-    """在工作线程里、删除请求发出前，用最新设置和最新种子再判一次。"""
-    import time
-    from services.downloader import (
-        _sync_get_qb_torrent_info_with_tags,
-        _sync_get_tr_torrent_info_with_tags,
-    )
+def seed_goal_send_allowed(downloader, info_hash: str, rule_mode: str, client) -> bool:
+    """客户端已经就绪。先用它查完种子，再读最新设置。
 
+    调用方紧接着就发删除，中间不再建连。查种子期间保存的开关、保留标签和门槛，
+    以这次读到的设置为准。登录失效等异常交给调用方决定要不要重试。
+    """
+    import time
+    from services.downloader import torrent_from_ready_client
+
+    latest = torrent_from_ready_client(downloader, info_hash, client)
+    if not latest:
+        return False
     probe = SessionLocal()
     try:
         current = load_auto_delete_config(probe)
@@ -1432,17 +1436,7 @@ def seed_goal_send_allowed(downloader, info_hash: str, rule_mode: str) -> bool:
         return False
     if not downloader_still_accepts_automation(downloader):
         return False
-    try:
-        if getattr(downloader, "type", None) == "qbittorrent":
-            latest = _sync_get_qb_torrent_info_with_tags(downloader, info_hash, fresh=True)
-        elif getattr(downloader, "type", None) == "transmission":
-            latest = _sync_get_tr_torrent_info_with_tags(downloader, info_hash)
-        else:
-            return False
-    except Exception as exc:
-        logger.info(f"做种达标: 发送前读取种子失败，取消发送: {exc}")
-        return False
-    if not latest or torrent_has_keep_tag(latest, keep_tag_names(current)):
+    if torrent_has_keep_tag(latest, keep_tag_names(current)):
         return False
     return seed_goal_reason(latest, current, time.time()) is not None
 
@@ -1526,7 +1520,7 @@ async def check_seed_goal_delete():
                     downloader,
                     info_hash,
                     delete_files=True,
-                    before_send=lambda dl=downloader, ih=info_hash, mode=rule_mode: seed_goal_send_allowed(dl, ih, mode),
+                    before_send=lambda client, dl=downloader, ih=info_hash, mode=rule_mode: seed_goal_send_allowed(dl, ih, mode, client),
                 )
                 if success:
                     history.status = "seed_goal_deleted"

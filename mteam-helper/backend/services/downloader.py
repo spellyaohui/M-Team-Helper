@@ -298,19 +298,56 @@ async def get_torrent_info(downloader, info_hash: str) -> Optional[Dict[str, Any
         return None
 
 
-def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool) -> bool:
-    """同步删除 Transmission 种子"""
+def _allow_send(before_send, client) -> bool:
+    """客户端已经可用。复核未通过或复核出错时不发删除。
+
+    qBittorrent 登录失效要原样抛出，让 qb_call 重新登录后再复核一次。
+    """
+    if before_send is None:
+        return True
+    try:
+        allowed = before_send(client)
+    except Exception as exc:
+        from services.qb_pool import _is_auth_error
+
+        if _is_auth_error(exc):
+            raise
+        logger.info(f"[Downloader] 删除发出前复核失败，取消发送: {exc}")
+        return False
+    if not allowed:
+        logger.info("[Downloader] 删除发出前复核未通过，取消发送")
+        return False
+    return True
+
+
+def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
+    """同步删除 Transmission 种子。
+
+    先建好客户端，再把复核交给 before_send。复核自己查完种子后才读设置。
+    手动删除不传 before_send。
+    """
     client = _get_tr_client(downloader)
+    if not _allow_send(before_send, client):
+        return False
     client.remove_torrent(ids=[info_hash], delete_data=delete_files)
     logger.info(f"[Downloader] 已删除种子: {mask_secret(info_hash, 4)}")
     return True
 
 
-def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool) -> bool:
-    qb_call(
-        downloader,
-        lambda client: client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files),
-    )
+def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
+    """同步删除 qBittorrent 种子。
+
+    复核放在 qb_call 交给我们的那个客户端上，查种子不再进 qb_call。
+    登录失效重试时，qb_call 会再次进入这里，于是重试前也会再复核。
+    """
+    def attempt(client):
+        if not _allow_send(before_send, client):
+            return False
+        client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files)
+        return True
+
+    if not qb_call(downloader, attempt):
+        return False
     invalidate_snapshot(downloader)
     logger.info(f"[Downloader] 已删除种子: {mask_secret(info_hash, 4)}")
     return True
@@ -319,30 +356,18 @@ def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool) -> b
 async def delete_torrent(downloader, info_hash: str, delete_files: bool = True, before_send=None) -> bool:
     """删除种子。
 
-    before_send 只给自动删种使用。它在工作线程里、真正发出删除请求之前执行。
-    任务已经排进线程池后设置又变了，仍由这次检查决定发不发。手动删除不传它。
+    before_send 只给自动删种使用。工作线程拿到可用客户端后才会调用它，
+    参数就是这个客户端。手动删除不传它。已经发出的请求不会撤回。
     """
-    def send(action):
-        if before_send is not None:
-            try:
-                allowed = before_send()
-            except Exception as exc:
-                logger.info(f"[Downloader] 删除发出前复核失败，取消发送: {exc}")
-                return False
-            if not allowed:
-                logger.info("[Downloader] 删除发出前复核未通过，取消发送")
-                return False
-        return action()
-
     try:
         if downloader.type == "qbittorrent":
             return await asyncio.to_thread(
-                send, lambda: _sync_delete_qb_torrent(downloader, info_hash, delete_files)
+                _sync_delete_qb_torrent, downloader, info_hash, delete_files, before_send
             )
 
         elif downloader.type == "transmission":
             return await asyncio.to_thread(
-                send, lambda: _sync_delete_tr_torrent(downloader, info_hash, delete_files)
+                _sync_delete_tr_torrent, downloader, info_hash, delete_files, before_send
             )
         
         return False
@@ -657,6 +682,23 @@ def _tr_torrent_dict(torrent) -> Dict[str, Any]:
         "upspeed": int(_tr_optional(torrent, "rate_upload", 0) or 0),
         "dlspeed": int(_tr_optional(torrent, "rate_download", 0) or 0),
     }
+
+
+def torrent_from_ready_client(downloader, info_hash: str, client) -> Optional[Dict[str, Any]]:
+    """用已经就绪的客户端读一颗种子。qB 不再申请操作锁。"""
+    if client is None:
+        return None
+    kind = getattr(downloader, "type", None)
+    if kind == "qbittorrent":
+        from services.qb_pool import qb_torrent_from_client
+
+        return qb_torrent_from_client(client, info_hash)
+    if kind == "transmission":
+        torrents = client.get_torrents(ids=[info_hash])
+        if not torrents:
+            return None
+        return _tr_torrent_dict(torrents[0])
+    return None
 
 
 def _sync_get_tr_torrent_info_with_tags(downloader, info_hash: str) -> Optional[Dict[str, Any]]:
