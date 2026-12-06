@@ -334,16 +334,58 @@ def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool, befo
     return True
 
 
+def _qb_delete_once(client, info_hash: str, delete_files: bool) -> None:
+    """做种达标只发一次删除请求。
+
+    qbittorrent-api 的 torrents_delete 收到 403 后，会在同一次调用里重新登录并重发。
+    那次重发不经过应用的复核。这里绕开那条自动重放，失败交回 qb_call，
+    由下一轮复核决定要不要再发。这次请求本身也不让 HTTP 适配器再重试。
+    """
+    from requests.adapters import HTTPAdapter
+
+    session = client._session
+    previous = dict(session.adapters)
+    session.mount("https://", HTTPAdapter(max_retries=0))
+    session.mount("http://", HTTPAdapter(max_retries=0))
+    try:
+        client._request(
+            http_method="post",
+            api_namespace="torrents",
+            api_method="delete",
+            data={
+                "hashes": client._list2string(info_hash, "|"),
+                "deleteFiles": bool(delete_files),
+            },
+        )
+    finally:
+        for prefix, adapter in previous.items():
+            session.mount(prefix, adapter)
+
+
+def _send_qb_delete(client, info_hash: str, delete_files: bool, *, recheck_each_send: bool) -> None:
+    """手动删除仍走 SDK。做种达标改走单次请求，避免库里自行重发。"""
+    if recheck_each_send and hasattr(client, "_request"):
+        _qb_delete_once(client, info_hash, delete_files)
+        return
+    client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files)
+
+
 def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
     """同步删除 qBittorrent 种子。
 
     复核放在 qb_call 交给我们的那个客户端上，查种子不再进 qb_call。
-    登录失效重试时，qb_call 会再次进入这里，于是重试前也会再复核。
+    做种达标的删除失败后，由 qb_call 重新登录并再次进入这里，重发前会再复核。
+    手动删除不传 before_send，仍由 SDK 自己处理 403。
     """
     def attempt(client):
         if not _allow_send(before_send, client):
             return False
-        client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files)
+        _send_qb_delete(
+            client,
+            info_hash,
+            delete_files,
+            recheck_each_send=before_send is not None,
+        )
         return True
 
     if not qb_call(downloader, attempt):

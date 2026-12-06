@@ -2186,3 +2186,146 @@ def test_qb_seed_goal_send_still_deletes_when_latest_settings_match(monkeypatch)
     assert deleted == [{"hashes": "goalhash", "delete_files": True}]
     qb_pool.reset_for_tests()
     db.close()
+
+
+def _install_qb_sdk_http(monkeypatch, on_second_login=None):
+    """用真实 qB SDK 的请求层做桩。403 由 HTTP 响应返回，不在 torrents_delete 外面抛。"""
+    import json
+    from requests import Response, Session
+
+    seen = {"login": 0, "info": 0, "delete": []}
+    torrent = {
+        "hash": "goalhash",
+        "name": "goal",
+        "size": 10,
+        "added_on": 1,
+        "ratio": 3,
+        "state": "uploading",
+        "progress": 1,
+        "downloaded": 10,
+        "uploaded": 30,
+        "tags": "",
+        "completion_on": 1,
+        "last_activity": 1,
+        "seeding_time": 0,
+        "upspeed": 0,
+        "dlspeed": 0,
+    }
+
+    def request(_self, method, url, **kwargs):
+        target = str(url)
+        response = Response()
+        response.status_code = 200
+        response.encoding = "utf-8"
+        response.url = target
+        response.reason = "OK"
+        body = b""
+        if str(method).lower() == "head":
+            pass
+        elif target.endswith("/auth/login"):
+            seen["login"] += 1
+            if seen["login"] == 2 and on_second_login is not None:
+                on_second_login()
+            body = b"Ok."
+        elif target.endswith("/torrents/info"):
+            seen["info"] += 1
+            body = json.dumps([torrent]).encode()
+        elif target.endswith("/torrents/delete"):
+            payload = dict(kwargs.get("data") or {})
+            seen["delete"].append(payload)
+            if len(seen["delete"]) == 1:
+                response.status_code = 403
+                response.reason = "Forbidden"
+                body = b"Forbidden"
+        response._content = body
+        return response
+
+    monkeypatch.setattr(Session, "request", request)
+    return seen
+
+
+def _wrap_qb_clients(monkeypatch):
+    from services import qb_pool
+
+    created = []
+    original = qb_pool._new_client
+
+    def new_client(downloader):
+        client = original(downloader)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(qb_pool, "_new_client", new_client)
+    qb_pool.reset_for_tests()
+    return created
+
+
+def _delete_files_requested(payload):
+    value = payload.get("deleteFiles")
+    return value is True or str(value).lower() == "true"
+
+
+def test_seed_goal_qb_sdk_403_does_not_replay_after_switch_off(monkeypatch):
+    """真实 SDK 收到删除 403 后会自己重登重发。重登期间关掉总开关时，不能再发第二次。"""
+    from services.downloader import delete_torrent
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    created = _wrap_qb_clients(monkeypatch)
+    seen = _install_qb_sdk_http(
+        monkeypatch,
+        on_second_login=lambda: _save_seed_goal_settings(factory, enabled=False),
+    )
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is False
+    assert len(created) == 2
+    assert seen["info"] == 2
+    assert len(seen["delete"]) == 1
+    assert _delete_files_requested(seen["delete"][0])
+    from services import qb_pool
+    qb_pool.reset_for_tests()
+    db.close()
+
+
+def test_seed_goal_qb_sdk_403_retries_only_after_recheck(monkeypatch):
+    """403 之后设置仍然达标时，可以再发一次，但必须先再查一次种子。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    created = _wrap_qb_clients(monkeypatch)
+    seen = _install_qb_sdk_http(monkeypatch)
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is True
+    assert len(created) == 2
+    assert seen["info"] == 2
+    assert len(seen["delete"]) == 2
+    assert all(_delete_files_requested(item) for item in seen["delete"])
+    qb_pool.reset_for_tests()
+    db.close()
+
+
+def test_manual_qb_delete_still_allows_sdk_403_replay(monkeypatch):
+    """手动删除仍走 SDK。同一次删除调用里的 403 重发不经过做种达标复核。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    created = _wrap_qb_clients(monkeypatch)
+    seen = _install_qb_sdk_http(
+        monkeypatch,
+        on_second_login=lambda: _save_seed_goal_settings(factory, enabled=False),
+    )
+    result = asyncio.run(delete_torrent(downloader, "goalhash", delete_files=True))
+    assert result is True
+    assert len(created) == 1
+    assert seen["info"] == 0
+    assert len(seen["delete"]) == 2
+    assert all(_delete_files_requested(item) for item in seen["delete"])
+    qb_pool.reset_for_tests()
+    db.close()
