@@ -121,7 +121,7 @@ docker-compose down              # 停止服务
 
 详细规则见 `.cursor/rules/mteam-release-versioning.mdc`。摘要：
 
-- **统一版本**：桌面端、网页端（`mteam-helper` 前后端一体）、Docker 共用 **2.0.x**；当前基线 **2.0.13**。
+- **统一版本**：桌面端、网页端（`mteam-helper` 前后端一体）、Docker 共用 **2.0.x**；当前基线 **2.0.14**。
 - **同步打包**：凡需用户重新部署/重装的功能改动，默认**同版本**内完成：前端 `npm run build`、桌面 `mteam-helper-desktop` 全量构建、Docker 镜像构建并更新 `docker-compose.yml` 中的 tag。
 - **不含 App**：`mteam-helper-Mobile` 可独立版本，不纳入上述三端齐发要求；**该目录为私有源码，已 gitignore，不得上传 GitHub。**
 
@@ -263,7 +263,7 @@ alwaysApply: true
 ## 版本基线
 
 - 产品对外版本使用 **2.0.x** 语义（与 GitHub Release `V2.0.x` 一致）。
-- **当前已发布：2.0.13**；此后每次发版从 **2.0.14** 起递增 patch（2.0.15…），**桌面端、网页端、Docker 必须使用同一版本号**。
+- **当前已发布：2.0.14**；此后每次发版从 **2.0.15** 起递增 patch（2.0.16…），**桌面端、网页端、Docker 必须使用同一版本号**。
 - **mteam-helper-Mobile（App / APK）不参与**本条规则，可独立发版。
 - **mteam-helper-Mobile 为私有源码**：目录已在根 `.gitignore` 中整目录屏蔽，**禁止** `git add`、提交或推送到公开仓库。
 
