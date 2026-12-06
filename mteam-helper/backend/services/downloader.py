@@ -607,6 +607,23 @@ def _tr_timestamp(value) -> int:
         return 0
 
 
+def _tr_labels(torrent) -> list:
+    """Transmission 的 labels 就是保留标签要看的标签。旧版本没有这个字段时按没有标签处理。"""
+    try:
+        value = getattr(torrent, "labels")
+    except Exception:
+        return []
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    try:
+        return [str(item).strip() for item in value if str(item).strip()]
+    except TypeError:
+        return []
+
+
 def _tr_torrent_dict(torrent) -> Dict[str, Any]:
     """批量列表和单种子复核使用同一套字段。"""
     progress = torrent.progress
@@ -621,7 +638,7 @@ def _tr_torrent_dict(torrent) -> Dict[str, Any]:
         "progress": progress,
         "downloaded": torrent.downloaded_ever,
         "uploaded": _tr_optional(torrent, "uploaded_ever", 0),
-        "tags": [],
+        "tags": _tr_labels(torrent),
         "is_completed": completed,
         "completion_on": _tr_timestamp(_tr_optional(torrent, "date_done", None)),
         "last_activity": _tr_timestamp(_tr_optional(torrent, "activity_date", None)),

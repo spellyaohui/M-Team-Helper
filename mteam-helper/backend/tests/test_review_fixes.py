@@ -1564,3 +1564,187 @@ def test_transmission_zero_seeding_time_is_not_completion_age(monkeypatch):
     asyncio.run(check_seed_goal_delete())
     assert deleted == []
     db.close()
+
+
+def test_seed_goal_master_switch_blocks_delete(monkeypatch):
+    """总开关关闭时，做种达标即使单独打开也不删。"""
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_seed_goal_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enabled": False,
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_ratio": 2,
+            "keep_tags": [],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "high")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [{
+            "hash": "high",
+            "name": "high",
+            "progress": 100,
+            "is_completed": True,
+            "ratio": 3,
+            "seeding_time": 0,
+            "tags": [],
+        }]
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append((info_hash, delete_files))
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == []
+    db.close()
+
+
+def test_seed_goal_stops_when_switch_turns_off_before_delete(monkeypatch):
+    """这一轮已经开始后关掉做种达标，删文件前会再看一次，不再删。"""
+    import json
+    from models import SystemSettings
+    from services.scheduler import check_seed_goal_delete
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="qbittorrent")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enabled": True,
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_ratio": 2,
+            "keep_tags": [],
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "high")
+    db.commit()
+    deleted = []
+
+    async def listing(_downloader, fresh=False):
+        return [{
+            "hash": "high",
+            "name": "high",
+            "progress": 100,
+            "is_completed": True,
+            "ratio": 3,
+            "seeding_time": 0,
+            "tags": [],
+        }]
+
+    async def lookup(_downloader, info_hash, fresh=False):
+        probe = factory()
+        row = probe.query(SystemSettings).filter(SystemSettings.key == "auto_delete_expired").one()
+        saved = json.loads(row.value)
+        saved["enable_seed_goal_delete"] = False
+        row.value = json.dumps(saved)
+        probe.commit()
+        probe.close()
+        return {
+            "hash": info_hash,
+            "name": info_hash,
+            "progress": 100,
+            "is_completed": True,
+            "ratio": 3,
+            "seeding_time": 0,
+            "tags": [],
+        }
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append((info_hash, delete_files))
+        return True
+
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.get_all_torrents_with_details", listing)
+    monkeypatch.setattr("services.scheduler.get_torrent_info_with_tags", lookup)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == []
+    db.close()
+
+
+def test_transmission_labels_protect_keep_tag(monkeypatch):
+    import json
+    from models import SystemSettings
+    from services.downloader import _sync_get_tr_all_torrents, _sync_get_tr_torrent_info_with_tags
+    from services.scheduler import check_seed_goal_delete
+
+    class Torrent:
+        hashString = "goalhash"
+        name = "goal"
+        total_size = 10
+        progress = 100
+        status = "seeding"
+        downloaded_ever = 10
+        ratio = 3
+        seconds_seeding = 0
+        labels = ["保留"]
+
+    class Bare:
+        hashString = "bare"
+        name = "bare"
+        total_size = 10
+        progress = 100
+        status = "seeding"
+        downloaded_ever = 10
+        ratio = 1
+
+    class Client:
+        def __init__(self, torrent):
+            self.torrent = torrent
+
+        def get_torrents(self, ids=None):
+            return [self.torrent]
+
+    factory = _factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    db.add(SystemSettings(
+        key="auto_delete_expired",
+        value=json.dumps({
+            "enabled": True,
+            "enable_seed_goal_delete": True,
+            "seed_goal_match": "any",
+            "seed_goal_ratio": 2,
+        }),
+    ))
+    rule = _managed_rule(db, downloader)
+    _bind_managed_history(db, downloader, rule, "goalhash")
+    db.commit()
+    labeled = Client(Torrent())
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: labeled)
+    batch = _sync_get_tr_all_torrents(downloader)
+    single = _sync_get_tr_torrent_info_with_tags(downloader, "goalhash")
+    assert batch[0]["tags"] == single["tags"] == ["保留"]
+    bare = Client(Bare())
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: bare)
+    assert _sync_get_tr_all_torrents(downloader)[0]["tags"] == []
+
+    deleted = []
+
+    async def remove(_downloader, info_hash, delete_files=True):
+        deleted.append((info_hash, delete_files))
+        return True
+
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _downloader: labeled)
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    monkeypatch.setattr("services.scheduler.delete_torrent", remove)
+    asyncio.run(check_seed_goal_delete())
+    assert deleted == []
+    db.close()

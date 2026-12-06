@@ -1415,7 +1415,7 @@ async def check_seed_goal_delete():
     db = SessionLocal()
     try:
         config = load_auto_delete_config(db)
-        if not config.get("enable_seed_goal_delete"):
+        if not config.get("enabled", True) or not config.get("enable_seed_goal_delete"):
             return
         keep_tags = keep_tag_names(config)
         delete_scope = config.get("delete_scope", "all")
@@ -1463,6 +1463,14 @@ async def check_seed_goal_delete():
                     continue
                 if not downloader_still_accepts_automation(downloader):
                     logger.info(f"做种达标: 下载器已停用或连接已变更，停止 {downloader.name}")
+                    break
+                probe = SessionLocal()
+                try:
+                    current = load_auto_delete_config(probe)
+                finally:
+                    probe.close()
+                if not current.get("enabled", True) or not current.get("enable_seed_goal_delete"):
+                    logger.info("做种达标: 自动删种或做种达标已关闭，停止后续删除")
                     break
                 success = await delete_torrent(downloader, info_hash, delete_files=True)
                 if success:
