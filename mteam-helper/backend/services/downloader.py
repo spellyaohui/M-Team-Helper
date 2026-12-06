@@ -334,12 +334,15 @@ def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool, befo
     return True
 
 
-def _qb_delete_once(client, info_hash: str, delete_files: bool) -> None:
+def _qb_delete_once(client, info_hash: str, delete_files: bool) -> bool:
     """做种达标只发一次删除请求。
 
     qbittorrent-api 的 torrents_delete 收到 403 后，会在同一次调用里重新登录并重发。
     那次重发不经过应用的复核。这里绕开那条自动重放，失败交回 qb_call，
     由下一轮复核决定要不要再发。这次请求本身也不让 HTTP 适配器再重试。
+
+    反代若返回 307 或 308，Requests 会保留原来的 POST 再发一次。做种达标关闭自动跳转，
+    并把 3xx 视为未删除，不再跟着跳。
     """
     from requests.adapters import HTTPAdapter
 
@@ -348,10 +351,11 @@ def _qb_delete_once(client, info_hash: str, delete_files: bool) -> None:
     session.mount("https://", HTTPAdapter(max_retries=0))
     session.mount("http://", HTTPAdapter(max_retries=0))
     try:
-        client._request(
+        response = client._request(
             http_method="post",
             api_namespace="torrents",
             api_method="delete",
+            requests_args={"allow_redirects": False},
             data={
                 "hashes": client._list2string(info_hash, "|"),
                 "deleteFiles": bool(delete_files),
@@ -360,14 +364,19 @@ def _qb_delete_once(client, info_hash: str, delete_files: bool) -> None:
     finally:
         for prefix, adapter in previous.items():
             session.mount(prefix, adapter)
+    status = int(getattr(response, "status_code", 0) or 0)
+    if 300 <= status < 400:
+        logger.info(f"[Downloader] 做种达标删除被重定向（{status}），视为未删除")
+        return False
+    return True
 
 
-def _send_qb_delete(client, info_hash: str, delete_files: bool, *, recheck_each_send: bool) -> None:
+def _send_qb_delete(client, info_hash: str, delete_files: bool, *, recheck_each_send: bool) -> bool:
     """手动删除仍走 SDK。做种达标改走单次请求，避免库里自行重发。"""
     if recheck_each_send and hasattr(client, "_request"):
-        _qb_delete_once(client, info_hash, delete_files)
-        return
+        return _qb_delete_once(client, info_hash, delete_files)
     client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files)
+    return True
 
 
 def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
@@ -380,13 +389,12 @@ def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool, befo
     def attempt(client):
         if not _allow_send(before_send, client):
             return False
-        _send_qb_delete(
+        return _send_qb_delete(
             client,
             info_hash,
             delete_files,
             recheck_each_send=before_send is not None,
         )
-        return True
 
     if not qb_call(downloader, attempt):
         return False

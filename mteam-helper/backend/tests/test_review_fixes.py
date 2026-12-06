@@ -2329,3 +2329,120 @@ def test_manual_qb_delete_still_allows_sdk_403_replay(monkeypatch):
     assert all(_delete_files_requested(item) for item in seen["delete"])
     qb_pool.reset_for_tests()
     db.close()
+
+
+def _install_qb_adapter_redirect(monkeypatch, status, on_first_redirect=None):
+    """在 HTTPAdapter.send 返回同源 307/308，让 Requests 自己的跳转逻辑有机会重发 POST。"""
+    import json
+    from requests import Response
+    from requests.adapters import HTTPAdapter
+    from requests.structures import CaseInsensitiveDict
+
+    seen = {"info": 0, "delete": []}
+    torrent = {
+        "hash": "goalhash",
+        "name": "goal",
+        "size": 10,
+        "added_on": 1,
+        "ratio": 3,
+        "state": "uploading",
+        "progress": 1,
+        "downloaded": 10,
+        "uploaded": 30,
+        "tags": "",
+        "completion_on": 1,
+        "last_activity": 1,
+        "seeding_time": 0,
+        "upspeed": 0,
+        "dlspeed": 0,
+    }
+
+    def send(_self, request, **_kwargs):
+        url = str(request.url)
+        response = Response()
+        response.request = request
+        response.url = url
+        response.encoding = "utf-8"
+        response.status_code = 200
+        response.reason = "OK"
+        response.headers = CaseInsensitiveDict()
+        body = b""
+        if str(request.method).lower() == "head":
+            pass
+        elif url.endswith("/auth/login"):
+            body = b"Ok."
+        elif url.endswith("/torrents/info"):
+            seen["info"] += 1
+            body = json.dumps([torrent]).encode()
+        elif url.endswith("/torrents/delete"):
+            raw = request.body or b""
+            if isinstance(raw, str):
+                raw = raw.encode()
+            seen["delete"].append(raw)
+            if len(seen["delete"]) == 1:
+                response.status_code = status
+                response.reason = "Redirect"
+                response.headers["Location"] = url
+                if on_first_redirect is not None:
+                    on_first_redirect()
+            else:
+                body = b"Ok."
+        response._content = body
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    return seen
+
+
+def _body_deletes_files(raw):
+    text = raw.decode() if isinstance(raw, bytes) else str(raw)
+    lowered = text.lower()
+    return "deletefiles=true" in lowered
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_seed_goal_qb_redirect_is_not_replayed(monkeypatch, status):
+    """反代返回 307/308 时不自动重发删除，也不把这次跳转记成删除成功。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    created = _wrap_qb_clients(monkeypatch)
+    seen = _install_qb_adapter_redirect(
+        monkeypatch,
+        status,
+        on_first_redirect=lambda: _save_seed_goal_settings(factory, enabled=False),
+    )
+    result = asyncio.run(delete_torrent(
+        downloader, "goalhash", delete_files=True, before_send=_goal_before_send(downloader),
+    ))
+    assert result is False
+    assert len(created) == 1
+    assert seen["info"] == 1
+    assert len(seen["delete"]) == 1
+    assert _body_deletes_files(seen["delete"][0])
+    qb_pool.reset_for_tests()
+    db.close()
+
+
+def test_manual_qb_delete_still_follows_redirect(monkeypatch):
+    """手动删除仍允许 HTTP 客户端跟随 307，不走做种达标的禁跳转。"""
+    from services.downloader import delete_torrent
+    from services import qb_pool
+
+    factory, db, downloader = _prepare_goal_downloader("qbittorrent")
+    created = _wrap_qb_clients(monkeypatch)
+    seen = _install_qb_adapter_redirect(
+        monkeypatch,
+        307,
+        on_first_redirect=lambda: _save_seed_goal_settings(factory, enabled=False),
+    )
+    result = asyncio.run(delete_torrent(downloader, "goalhash", delete_files=True))
+    assert result is True
+    assert len(created) == 1
+    assert seen["info"] == 0
+    assert len(seen["delete"]) == 2
+    assert all(_body_deletes_files(item) for item in seen["delete"])
+    qb_pool.reset_for_tests()
+    db.close()
