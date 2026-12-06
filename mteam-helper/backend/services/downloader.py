@@ -298,41 +298,127 @@ async def get_torrent_info(downloader, info_hash: str) -> Optional[Dict[str, Any
         return None
 
 
-def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool) -> bool:
-    """同步删除 Transmission 种子"""
+def _allow_send(before_send, client) -> bool:
+    """客户端已经可用。复核未通过或复核出错时不发删除。
+
+    qBittorrent 登录失效要原样抛出，让 qb_call 重新登录后再复核一次。
+    """
+    if before_send is None:
+        return True
+    try:
+        allowed = before_send(client)
+    except Exception as exc:
+        from services.qb_pool import _is_auth_error
+
+        if _is_auth_error(exc):
+            raise
+        logger.info(f"[Downloader] 删除发出前复核失败，取消发送: {exc}")
+        return False
+    if not allowed:
+        logger.info("[Downloader] 删除发出前复核未通过，取消发送")
+        return False
+    return True
+
+
+def _sync_delete_tr_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
+    """同步删除 Transmission 种子。
+
+    先建好客户端，再把复核交给 before_send。复核自己查完种子后才读设置。
+    手动删除不传 before_send。
+    """
     client = _get_tr_client(downloader)
+    if not _allow_send(before_send, client):
+        return False
     client.remove_torrent(ids=[info_hash], delete_data=delete_files)
     logger.info(f"[Downloader] 已删除种子: {mask_secret(info_hash, 4)}")
     return True
 
 
-def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool) -> bool:
-    qb_call(
-        downloader,
-        lambda client: client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files),
-    )
+def _qb_delete_once(client, info_hash: str, delete_files: bool) -> bool:
+    """做种达标只发一次删除请求。
+
+    qbittorrent-api 的 torrents_delete 收到 403 后，会在同一次调用里重新登录并重发。
+    那次重发不经过应用的复核。这里绕开那条自动重放，失败交回 qb_call，
+    由下一轮复核决定要不要再发。这次请求本身也不让 HTTP 适配器再重试。
+
+    反代若返回 307 或 308，Requests 会保留原来的 POST 再发一次。做种达标关闭自动跳转，
+    并把 3xx 视为未删除，不再跟着跳。
+    """
+    from requests.adapters import HTTPAdapter
+
+    session = client._session
+    previous = dict(session.adapters)
+    session.mount("https://", HTTPAdapter(max_retries=0))
+    session.mount("http://", HTTPAdapter(max_retries=0))
+    try:
+        response = client._request(
+            http_method="post",
+            api_namespace="torrents",
+            api_method="delete",
+            requests_args={"allow_redirects": False},
+            data={
+                "hashes": client._list2string(info_hash, "|"),
+                "deleteFiles": bool(delete_files),
+            },
+        )
+    finally:
+        for prefix, adapter in previous.items():
+            session.mount(prefix, adapter)
+    status = int(getattr(response, "status_code", 0) or 0)
+    if 300 <= status < 400:
+        logger.info(f"[Downloader] 做种达标删除被重定向（{status}），视为未删除")
+        return False
+    return True
+
+
+def _send_qb_delete(client, info_hash: str, delete_files: bool, *, recheck_each_send: bool) -> bool:
+    """手动删除仍走 SDK。做种达标改走单次请求，避免库里自行重发。"""
+    if recheck_each_send and hasattr(client, "_request"):
+        return _qb_delete_once(client, info_hash, delete_files)
+    client.torrents_delete(torrent_hashes=info_hash, delete_files=delete_files)
+    return True
+
+
+def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool, before_send=None) -> bool:
+    """同步删除 qBittorrent 种子。
+
+    复核放在 qb_call 交给我们的那个客户端上，查种子不再进 qb_call。
+    做种达标的删除失败后，由 qb_call 重新登录并再次进入这里，重发前会再复核。
+    手动删除不传 before_send，仍由 SDK 自己处理 403。
+    """
+    def attempt(client):
+        if not _allow_send(before_send, client):
+            return False
+        return _send_qb_delete(
+            client,
+            info_hash,
+            delete_files,
+            recheck_each_send=before_send is not None,
+        )
+
+    if not qb_call(downloader, attempt):
+        return False
     invalidate_snapshot(downloader)
     logger.info(f"[Downloader] 已删除种子: {mask_secret(info_hash, 4)}")
     return True
 
 
-async def delete_torrent(downloader, info_hash: str, delete_files: bool = True) -> bool:
-    """删除种子
-    
-    Args:
-        downloader: 下载器配置对象
-        info_hash: 种子哈希
-        delete_files: 是否同时删除文件
-    
-    Returns:
-        是否成功
+async def delete_torrent(downloader, info_hash: str, delete_files: bool = True, before_send=None) -> bool:
+    """删除种子。
+
+    before_send 只给自动删种使用。工作线程拿到可用客户端后才会调用它，
+    参数就是这个客户端。手动删除不传它。已经发出的请求不会撤回。
     """
     try:
         if downloader.type == "qbittorrent":
-            return await asyncio.to_thread(_sync_delete_qb_torrent, downloader, info_hash, delete_files)
+            return await asyncio.to_thread(
+                _sync_delete_qb_torrent, downloader, info_hash, delete_files, before_send
+            )
 
         elif downloader.type == "transmission":
-            return await asyncio.to_thread(_sync_delete_tr_torrent, downloader, info_hash, delete_files)
+            return await asyncio.to_thread(
+                _sync_delete_tr_torrent, downloader, info_hash, delete_files, before_send
+            )
         
         return False
     
@@ -607,6 +693,23 @@ def _tr_timestamp(value) -> int:
         return 0
 
 
+def _tr_labels(torrent) -> list:
+    """Transmission 的 labels 就是保留标签要看的标签。旧版本没有这个字段时按没有标签处理。"""
+    try:
+        value = getattr(torrent, "labels")
+    except Exception:
+        return []
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    try:
+        return [str(item).strip() for item in value if str(item).strip()]
+    except TypeError:
+        return []
+
+
 def _tr_torrent_dict(torrent) -> Dict[str, Any]:
     """批量列表和单种子复核使用同一套字段。"""
     progress = torrent.progress
@@ -621,7 +724,7 @@ def _tr_torrent_dict(torrent) -> Dict[str, Any]:
         "progress": progress,
         "downloaded": torrent.downloaded_ever,
         "uploaded": _tr_optional(torrent, "uploaded_ever", 0),
-        "tags": [],
+        "tags": _tr_labels(torrent),
         "is_completed": completed,
         "completion_on": _tr_timestamp(_tr_optional(torrent, "date_done", None)),
         "last_activity": _tr_timestamp(_tr_optional(torrent, "activity_date", None)),
@@ -629,6 +732,23 @@ def _tr_torrent_dict(torrent) -> Dict[str, Any]:
         "upspeed": int(_tr_optional(torrent, "rate_upload", 0) or 0),
         "dlspeed": int(_tr_optional(torrent, "rate_download", 0) or 0),
     }
+
+
+def torrent_from_ready_client(downloader, info_hash: str, client) -> Optional[Dict[str, Any]]:
+    """用已经就绪的客户端读一颗种子。qB 不再申请操作锁。"""
+    if client is None:
+        return None
+    kind = getattr(downloader, "type", None)
+    if kind == "qbittorrent":
+        from services.qb_pool import qb_torrent_from_client
+
+        return qb_torrent_from_client(client, info_hash)
+    if kind == "transmission":
+        torrents = client.get_torrents(ids=[info_hash])
+        if not torrents:
+            return None
+        return _tr_torrent_dict(torrents[0])
+    return None
 
 
 def _sync_get_tr_torrent_info_with_tags(downloader, info_hash: str) -> Optional[Dict[str, Any]]:

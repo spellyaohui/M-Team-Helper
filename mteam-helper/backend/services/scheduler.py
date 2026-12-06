@@ -1407,6 +1407,40 @@ async def sync_download_status():
         db.close()
 
 
+def seed_goal_send_allowed(downloader, info_hash: str, rule_mode: str, client) -> bool:
+    """客户端已经就绪。先用它查完种子，再读最新设置。
+
+    调用方紧接着就发删除，中间不再建连。查种子期间保存的开关、保留标签和门槛，
+    以这次读到的设置为准。登录失效等异常交给调用方决定要不要重试。
+    """
+    import time
+    from services.downloader import torrent_from_ready_client
+
+    latest = torrent_from_ready_client(downloader, info_hash, client)
+    if not latest:
+        return False
+    probe = SessionLocal()
+    try:
+        current = load_auto_delete_config(probe)
+    except Exception as exc:
+        logger.info(f"做种达标: 读取最新设置失败，取消发送: {exc}")
+        return False
+    finally:
+        probe.close()
+    if not current.get("enabled", True) or not current.get("enable_seed_goal_delete"):
+        return False
+    scope = current.get("delete_scope", "all")
+    if scope == "normal" and rule_mode == "adult":
+        return False
+    if scope == "adult" and rule_mode == "normal":
+        return False
+    if not downloader_still_accepts_automation(downloader):
+        return False
+    if torrent_has_keep_tag(latest, keep_tag_names(current)):
+        return False
+    return seed_goal_reason(latest, current, time.time()) is not None
+
+
 async def check_seed_goal_delete():
     """已完成、且由本程序规则推送的种子，做种时长、分享率或未活动达到设定后删除。"""
     import time
@@ -1415,7 +1449,7 @@ async def check_seed_goal_delete():
     db = SessionLocal()
     try:
         config = load_auto_delete_config(db)
-        if not config.get("enable_seed_goal_delete"):
+        if not config.get("enabled", True) or not config.get("enable_seed_goal_delete"):
             return
         keep_tags = keep_tag_names(config)
         delete_scope = config.get("delete_scope", "all")
@@ -1456,15 +1490,38 @@ async def check_seed_goal_delete():
                 except Exception as exc:
                     logger.info(f"做种达标: 删除前复核失败，跳过 {torrent.get('name')}: {exc}")
                     continue
-                if not latest or torrent_has_keep_tag(latest, keep_tags):
+                if not latest:
                     continue
-                reason = seed_goal_reason(latest, config, time.time())
+                probe = SessionLocal()
+                try:
+                    current = load_auto_delete_config(probe)
+                finally:
+                    probe.close()
+                if not current.get("enabled", True) or not current.get("enable_seed_goal_delete"):
+                    logger.info("做种达标: 自动删种或做种达标已关闭，停止后续删除")
+                    break
+                if torrent_has_keep_tag(latest, keep_tag_names(current)):
+                    logger.info(f"做种达标: 最新保留标签命中，跳过 {torrent.get('name')}")
+                    continue
+                reason = seed_goal_reason(latest, current, time.time())
                 if not reason:
+                    logger.info(f"做种达标: 按最新条件未达标，跳过 {torrent.get('name')}")
+                    continue
+                scope = current.get("delete_scope", "all")
+                if scope == "normal" and rule.mode == "adult":
+                    continue
+                if scope == "adult" and rule.mode == "normal":
                     continue
                 if not downloader_still_accepts_automation(downloader):
                     logger.info(f"做种达标: 下载器已停用或连接已变更，停止 {downloader.name}")
                     break
-                success = await delete_torrent(downloader, info_hash, delete_files=True)
+                rule_mode = rule.mode
+                success = await delete_torrent(
+                    downloader,
+                    info_hash,
+                    delete_files=True,
+                    before_send=lambda client, dl=downloader, ih=info_hash, mode=rule_mode: seed_goal_send_allowed(dl, ih, mode, client),
+                )
                 if success:
                     history.status = "seed_goal_deleted"
                     deleted += 1
