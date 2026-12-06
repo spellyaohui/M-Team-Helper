@@ -695,7 +695,7 @@ def test_dynamic_delete_stops_when_downloader_disabled_mid_batch(monkeypatch):
             {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
         ]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -741,7 +741,7 @@ def test_dynamic_delete_skips_torrents_without_rule_history(monkeypatch):
             {"hash": "wrong-tag", "name": "标签不符", "size": 2 * 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 3, "ratio": 1, "tags": ["other"]},
         ]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -788,7 +788,7 @@ def test_dynamic_delete_frees_down_to_remaining_capacity(monkeypatch):
             {"hash": "c", "name": "three", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 3, "ratio": 1, "tags": []},
         ]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -833,7 +833,7 @@ def test_dynamic_delete_starts_when_usage_reaches_threshold(monkeypatch):
             {"hash": "b", "name": "two", "size": 1024 ** 3, "progress": 100, "state": "uploading", "added_on": 2, "ratio": 1, "tags": []},
         ]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -876,7 +876,7 @@ def test_unregistered_delete_stops_when_downloader_disabled_mid_batch(monkeypatc
     async def flags(_downloader, hashes):
         return {item: True for item in hashes}
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1007,7 +1007,7 @@ def test_dynamic_delete_skips_keep_tag(monkeypatch):
             {"hash": "plain", "name": "plain", "size": 1024 ** 3, "progress": 100, "added_on": 2, "tags": []},
         ]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1058,7 +1058,7 @@ def test_seed_goal_any_deletes_ratio_match_and_skips_keep_tag(monkeypatch):
     async def lookup(_downloader, info_hash, fresh=False):
         return next(item for item in torrents if item["hash"] == info_hash)
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1116,7 +1116,7 @@ def test_seed_goal_all_waits_until_every_condition(monkeypatch):
         rows = await listing(_downloader, fresh)
         return rows[0]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1199,7 +1199,7 @@ def test_capacity_delete_rechecks_keep_tag_on_qb(monkeypatch):
             row["tags"] = ["保留"]
         return row
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1236,7 +1236,7 @@ def test_capacity_delete_stops_if_disabled_during_recheck(monkeypatch):
         accepts["ok"] = False
         return dict(next(item for item in rows if item["hash"] == info_hash))
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1284,7 +1284,7 @@ def test_unregistered_delete_rechecks_keep_tag_on_qb(monkeypatch):
     async def flags(_downloader, hashes):
         return {item: True for item in hashes}
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1337,7 +1337,7 @@ def test_capacity_delete_skips_when_transmission_recheck_fails(monkeypatch):
     async def listing(_downloader, fresh=False):
         return [_completed("a", 1), _completed("b", 2)]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1375,7 +1375,7 @@ def test_unregistered_delete_skips_when_transmission_recheck_fails(monkeypatch):
     async def flags(_downloader, hashes):
         return {item: True for item in hashes}
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1512,7 +1512,7 @@ def test_transmission_seed_goal_recheck_uses_real_seeding_time(monkeypatch):
     assert single["last_activity"] == batch[0]["last_activity"] == finished_at
     assert single["upspeed"] == single["dlspeed"] == 0
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1555,7 +1555,7 @@ def test_transmission_zero_seeding_time_is_not_completion_age(monkeypatch):
     assert batch[0]["seeding_time"] == single["seeding_time"] == 0
     assert batch[0]["completion_on"] == finished_at
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append(info_hash)
         return True
 
@@ -1601,7 +1601,7 @@ def test_seed_goal_master_switch_blocks_delete(monkeypatch):
             "tags": [],
         }]
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append((info_hash, delete_files))
         return True
 
@@ -1666,7 +1666,7 @@ def test_seed_goal_stops_when_switch_turns_off_before_delete(monkeypatch):
             "tags": [],
         }
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append((info_hash, delete_files))
         return True
 
@@ -1738,7 +1738,7 @@ def test_transmission_labels_protect_keep_tag(monkeypatch):
 
     deleted = []
 
-    async def remove(_downloader, info_hash, delete_files=True):
+    async def remove(_downloader, info_hash, delete_files=True, **_kwargs):
         deleted.append((info_hash, delete_files))
         return True
 
@@ -1747,4 +1747,198 @@ def test_transmission_labels_protect_keep_tag(monkeypatch):
     monkeypatch.setattr("services.scheduler.delete_torrent", remove)
     asyncio.run(check_seed_goal_delete())
     assert deleted == []
+    db.close()
+
+
+def _shared_factory():
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(bind=engine)
+
+
+class _TrackedTorrent:
+    def __init__(self, labels=None, ratio=3):
+        self.hashString = "goalhash"
+        self.name = "goal"
+        self.total_size = 10
+        self.progress = 100
+        self.status = "seeding"
+        self.downloaded_ever = 10
+        self.ratio = ratio
+        self.seconds_seeding = 0
+        self.labels = list(labels or [])
+
+
+class _TrackedClient:
+    def __init__(self, torrent):
+        self.torrent = torrent
+        self.removed = []
+
+    def get_torrents(self, ids=None):
+        return [self.torrent]
+
+    def remove_torrent(self, ids=None, delete_data=None):
+        self.removed.append({"ids": ids, "delete_data": delete_data})
+
+
+def _seed_goal_settings(db, **extra):
+    import json
+    from models import SystemSettings
+
+    payload = {
+        "enabled": True,
+        "enable_seed_goal_delete": True,
+        "seed_goal_match": "any",
+        "seed_goal_ratio": 2,
+        "seed_goal_hours": 0,
+        "seed_goal_inactive_hours": 0,
+        "keep_tags": ["保留"],
+    }
+    payload.update(extra)
+    db.add(SystemSettings(key="auto_delete_expired", value=json.dumps(payload)))
+    db.commit()
+
+
+def _save_seed_goal_settings(factory, **changes):
+    import json
+    from models import SystemSettings
+
+    probe = factory()
+    row = probe.query(SystemSettings).filter(SystemSettings.key == "auto_delete_expired").one()
+    saved = json.loads(row.value)
+    saved.update(changes)
+    row.value = json.dumps(saved)
+    probe.commit()
+    probe.close()
+
+
+def test_seed_goal_rechecks_new_keep_tag_and_ratio_before_send(monkeypatch):
+    """复核期间改成保留「归档」，或把分享率门槛从 2 调到 4，都不再发删除。"""
+    from services.downloader import _sync_get_tr_torrent_info_with_tags
+    from services.scheduler import check_seed_goal_delete
+
+    def run(labels, mutate):
+        factory = _shared_factory()
+        db = factory()
+        downloader = _downloader(db, kind="transmission")
+        _seed_goal_settings(db)
+        rule = _managed_rule(db, downloader)
+        _bind_managed_history(db, downloader, rule, "goalhash")
+        db.commit()
+        client = _TrackedClient(_TrackedTorrent(labels=labels, ratio=3))
+        changed = {"done": False}
+
+        def read_one(dl, info_hash):
+            info = _sync_get_tr_torrent_info_with_tags(dl, info_hash)
+            if not changed["done"]:
+                changed["done"] = True
+                mutate(factory)
+            return info
+
+        monkeypatch.setattr("services.downloader._get_tr_client", lambda _dl: client)
+        monkeypatch.setattr("services.downloader._sync_get_tr_torrent_info_with_tags", read_one)
+        monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+        asyncio.run(check_seed_goal_delete())
+        db.close()
+        return client.removed
+
+    assert run(["归档"], lambda factory: _save_seed_goal_settings(factory, keep_tags=["保留", "归档"])) == []
+    assert run([], lambda factory: _save_seed_goal_settings(factory, seed_goal_ratio=4)) == []
+
+
+def test_queued_seed_goal_delete_uses_settings_at_send_time(monkeypatch):
+    """删除已排进线程池后把分享率门槛调高，工作线程发出请求前不再删除。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from services.downloader import delete_torrent
+    from services.scheduler import seed_goal_send_allowed
+
+    factory = _shared_factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    _seed_goal_settings(db)
+    db.commit()
+    for field in ("type", "host", "port", "username", "password", "use_ssl", "id", "is_active"):
+        getattr(downloader, field, None)
+    client = _TrackedClient(_TrackedTorrent(ratio=3))
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _dl: client)
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(pool)
+        started = threading.Event()
+        release = threading.Event()
+        queued = threading.Event()
+        submits = {"n": 0}
+        original_submit = pool.submit
+
+        def tracking_submit(fn, /, *args, **kwargs):
+            future = original_submit(fn, *args, **kwargs)
+            submits["n"] += 1
+            if submits["n"] >= 2:
+                queued.set()
+            return future
+
+        pool.submit = tracking_submit
+
+        def occupy():
+            started.set()
+            release.wait(5)
+
+        occupy_task = loop.run_in_executor(None, occupy)
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        delete_task = asyncio.create_task(delete_torrent(
+            downloader,
+            "goalhash",
+            delete_files=True,
+            before_send=lambda: seed_goal_send_allowed(downloader, "goalhash", "normal"),
+        ))
+        for _ in range(200):
+            if queued.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert queued.is_set()
+        _save_seed_goal_settings(factory, seed_goal_ratio=4)
+        release.set()
+        result = await delete_task
+        await occupy_task
+        pool.shutdown(wait=True)
+        return result
+
+    assert asyncio.run(main()) is False
+    assert client.removed == []
+    db.close()
+
+
+def test_seed_goal_send_still_deletes_when_latest_settings_match(monkeypatch):
+    from services.downloader import delete_torrent
+    from services.scheduler import seed_goal_send_allowed
+
+    factory = _shared_factory()
+    db = factory()
+    downloader = _downloader(db, kind="transmission")
+    _seed_goal_settings(db)
+    db.commit()
+    for field in ("type", "host", "port", "username", "password", "use_ssl", "id", "is_active"):
+        getattr(downloader, field, None)
+    client = _TrackedClient(_TrackedTorrent(ratio=3))
+    monkeypatch.setattr("services.downloader._get_tr_client", lambda _dl: client)
+    monkeypatch.setattr("services.scheduler.SessionLocal", factory)
+    result = asyncio.run(delete_torrent(
+        downloader,
+        "goalhash",
+        delete_files=True,
+        before_send=lambda: seed_goal_send_allowed(downloader, "goalhash", "normal"),
+    ))
+    assert result is True
+    assert client.removed == [{"ids": ["goalhash"], "delete_data": True}]
     db.close()

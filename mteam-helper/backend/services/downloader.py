@@ -316,23 +316,34 @@ def _sync_delete_qb_torrent(downloader, info_hash: str, delete_files: bool) -> b
     return True
 
 
-async def delete_torrent(downloader, info_hash: str, delete_files: bool = True) -> bool:
-    """删除种子
-    
-    Args:
-        downloader: 下载器配置对象
-        info_hash: 种子哈希
-        delete_files: 是否同时删除文件
-    
-    Returns:
-        是否成功
+async def delete_torrent(downloader, info_hash: str, delete_files: bool = True, before_send=None) -> bool:
+    """删除种子。
+
+    before_send 只给自动删种使用。它在工作线程里、真正发出删除请求之前执行。
+    任务已经排进线程池后设置又变了，仍由这次检查决定发不发。手动删除不传它。
     """
+    def send(action):
+        if before_send is not None:
+            try:
+                allowed = before_send()
+            except Exception as exc:
+                logger.info(f"[Downloader] 删除发出前复核失败，取消发送: {exc}")
+                return False
+            if not allowed:
+                logger.info("[Downloader] 删除发出前复核未通过，取消发送")
+                return False
+        return action()
+
     try:
         if downloader.type == "qbittorrent":
-            return await asyncio.to_thread(_sync_delete_qb_torrent, downloader, info_hash, delete_files)
+            return await asyncio.to_thread(
+                send, lambda: _sync_delete_qb_torrent(downloader, info_hash, delete_files)
+            )
 
         elif downloader.type == "transmission":
-            return await asyncio.to_thread(_sync_delete_tr_torrent, downloader, info_hash, delete_files)
+            return await asyncio.to_thread(
+                send, lambda: _sync_delete_tr_torrent(downloader, info_hash, delete_files)
+            )
         
         return False
     

@@ -1407,6 +1407,46 @@ async def sync_download_status():
         db.close()
 
 
+def seed_goal_send_allowed(downloader, info_hash: str, rule_mode: str) -> bool:
+    """在工作线程里、删除请求发出前，用最新设置和最新种子再判一次。"""
+    import time
+    from services.downloader import (
+        _sync_get_qb_torrent_info_with_tags,
+        _sync_get_tr_torrent_info_with_tags,
+    )
+
+    probe = SessionLocal()
+    try:
+        current = load_auto_delete_config(probe)
+    except Exception as exc:
+        logger.info(f"做种达标: 读取最新设置失败，取消发送: {exc}")
+        return False
+    finally:
+        probe.close()
+    if not current.get("enabled", True) or not current.get("enable_seed_goal_delete"):
+        return False
+    scope = current.get("delete_scope", "all")
+    if scope == "normal" and rule_mode == "adult":
+        return False
+    if scope == "adult" and rule_mode == "normal":
+        return False
+    if not downloader_still_accepts_automation(downloader):
+        return False
+    try:
+        if getattr(downloader, "type", None) == "qbittorrent":
+            latest = _sync_get_qb_torrent_info_with_tags(downloader, info_hash, fresh=True)
+        elif getattr(downloader, "type", None) == "transmission":
+            latest = _sync_get_tr_torrent_info_with_tags(downloader, info_hash)
+        else:
+            return False
+    except Exception as exc:
+        logger.info(f"做种达标: 发送前读取种子失败，取消发送: {exc}")
+        return False
+    if not latest or torrent_has_keep_tag(latest, keep_tag_names(current)):
+        return False
+    return seed_goal_reason(latest, current, time.time()) is not None
+
+
 async def check_seed_goal_delete():
     """已完成、且由本程序规则推送的种子，做种时长、分享率或未活动达到设定后删除。"""
     import time
@@ -1456,14 +1496,8 @@ async def check_seed_goal_delete():
                 except Exception as exc:
                     logger.info(f"做种达标: 删除前复核失败，跳过 {torrent.get('name')}: {exc}")
                     continue
-                if not latest or torrent_has_keep_tag(latest, keep_tags):
+                if not latest:
                     continue
-                reason = seed_goal_reason(latest, config, time.time())
-                if not reason:
-                    continue
-                if not downloader_still_accepts_automation(downloader):
-                    logger.info(f"做种达标: 下载器已停用或连接已变更，停止 {downloader.name}")
-                    break
                 probe = SessionLocal()
                 try:
                     current = load_auto_delete_config(probe)
@@ -1472,7 +1506,28 @@ async def check_seed_goal_delete():
                 if not current.get("enabled", True) or not current.get("enable_seed_goal_delete"):
                     logger.info("做种达标: 自动删种或做种达标已关闭，停止后续删除")
                     break
-                success = await delete_torrent(downloader, info_hash, delete_files=True)
+                if torrent_has_keep_tag(latest, keep_tag_names(current)):
+                    logger.info(f"做种达标: 最新保留标签命中，跳过 {torrent.get('name')}")
+                    continue
+                reason = seed_goal_reason(latest, current, time.time())
+                if not reason:
+                    logger.info(f"做种达标: 按最新条件未达标，跳过 {torrent.get('name')}")
+                    continue
+                scope = current.get("delete_scope", "all")
+                if scope == "normal" and rule.mode == "adult":
+                    continue
+                if scope == "adult" and rule.mode == "normal":
+                    continue
+                if not downloader_still_accepts_automation(downloader):
+                    logger.info(f"做种达标: 下载器已停用或连接已变更，停止 {downloader.name}")
+                    break
+                rule_mode = rule.mode
+                success = await delete_torrent(
+                    downloader,
+                    info_hash,
+                    delete_files=True,
+                    before_send=lambda dl=downloader, ih=info_hash, mode=rule_mode: seed_goal_send_allowed(dl, ih, mode),
+                )
                 if success:
                     history.status = "seed_goal_deleted"
                     deleted += 1
