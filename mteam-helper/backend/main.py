@@ -83,7 +83,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.APP_NAME,
     description="M-Team PT 助手 API",
-    version="2.0.14",
+    version="2.0.15",
     lifespan=lifespan,
     docs_url="/docs" if settings.DEBUG else None,
     redoc_url="/redoc" if settings.DEBUG else None,
@@ -116,9 +116,9 @@ app.include_router(torrents.router)
 app.include_router(rules.router)
 app.include_router(history.router)
 
-# 导入设置路由
-from routers import settings
-app.include_router(settings.router)
+# 导入设置路由。不能占用 settings 这个名字，否则会盖住 config.settings。
+from routers import settings as settings_router
+app.include_router(settings_router.router)
 
 # 导入仪表盘路由
 from routers import dashboard
@@ -151,4 +151,5 @@ if FRONTEND_DIR.exists():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=settings.HOST, port=settings.PORT)
+    from config import settings as runtime_settings
+    uvicorn.run(app, host=runtime_settings.HOST, port=runtime_settings.PORT)
