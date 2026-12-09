@@ -1,5 +1,6 @@
 import httpx
 from typing import Optional, Dict, Any, List
+from urllib.parse import urlparse
 from config import settings
 from utils.logger import mteam_logger as logger
 from utils.mteam_http import get_mteam_http_client
@@ -19,7 +20,8 @@ async def _download_following_allowed_hops(
     current = url
     for _ in range(_MAX_DOWNLOAD_HOPS):
         if not is_allowed_download_url(current, base_url):
-            logger.warning("拒绝下载种子：URL 不在允许的 M-Team 主机")
+            host = urlparse(current).hostname or ""
+            logger.warning("拒绝下载种子：主机不在允许列表: %s", host)
             return None
         response = await client.get(current, timeout=timeout, follow_redirects=False)
         if 300 <= response.status_code < 400:

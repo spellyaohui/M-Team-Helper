@@ -20,8 +20,8 @@ _LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
 _AWS_IMDS_V6 = ipaddress.ip_address("fd00:ec2::254")
 
-# M-Team 明确域名白名单（含子域）
-_MTEAM_SUFFIXES = ("m-team.cc", "m-team.io")
+# 站点域名，以及种子文件 CDN。下载接口会 302 到 halomt.com 的区域节点。
+_MTEAM_SUFFIXES = ("m-team.cc", "m-team.io", "halomt.com")
 
 
 def _normalize_host(host: Optional[str]) -> str:
@@ -142,7 +142,7 @@ def _host_is_mteam(host: str, base_host: str) -> bool:
 
 
 def is_allowed_download_url(url: str, base_url: str) -> bool:
-    """种子下载 URL：仅 http(s)，且 host 为 MTEAM_BASE_URL 或 m-team 白名单。"""
+    """种子下载 URL：仅 http(s)，且 host 为站点域名或种子 CDN。"""
     if not url or not isinstance(url, str):
         return False
     parsed = urlparse(url)

@@ -46,6 +46,24 @@ def test_download_aborts_before_requesting_metadata_hop():
     assert all("169.254" not in url for url in requested)
 
 
+def test_download_allows_mteam_cdn_redirect():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.m-team.cc":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://fr1.halomt.com/file.torrent"},
+                request=request,
+            )
+        return httpx.Response(200, content=b"d8:announce", request=request)
+
+    content, requested = _run_download(handler, "https://api.m-team.cc/dl?token=1")
+    assert content == b"d8:announce"
+    assert requested == [
+        "https://api.m-team.cc/dl?token=1",
+        "https://fr1.halomt.com/file.torrent",
+    ]
+
+
 def test_download_allows_mteam_to_mteam_redirect():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "api.m-team.cc":

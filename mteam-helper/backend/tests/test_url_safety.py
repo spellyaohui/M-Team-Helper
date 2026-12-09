@@ -30,6 +30,9 @@ def test_download_url_only_http_and_mteam_host():
     base = "https://api.m-team.cc"
     assert is_allowed_download_url("https://api.m-team.cc/dl?x=1", base) is True
     assert is_allowed_download_url("https://kp.m-team.cc/dl", base) is True
+    assert is_allowed_download_url("https://fr1.halomt.com/file.torrent", base) is True
+    assert is_allowed_download_url("https://halomt.com/file.torrent", base) is True
+    assert is_allowed_download_url("https://fr1.halomt.com.evil.example/x", base) is False
     assert is_allowed_download_url("http://evil.example/x", base) is False
     assert is_allowed_download_url("file:///etc/passwd", base) is False
     assert is_allowed_download_url("https://169.254.169.254/latest", base) is False
